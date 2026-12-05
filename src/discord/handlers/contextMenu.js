@@ -14,10 +14,11 @@ const {
   getByteCodeOptions,
 } = require("../../tools/bytecode");
 const {
-  getCodeFromContextMenu,
   getInputsFromContext,
+  getRunSourcesFromContextMenu,
   getTagSourceFromContextMenu,
 } = require("../attachments");
+const { buildModuleRun } = require("../modules");
 const { createByteModal, createCompileModal } = require("../modals");
 const { reply } = require("../reply");
 const { sendCompileRequestToRoblox } = require("../tasks");
@@ -130,7 +131,10 @@ async function handleContextMenu(interaction) {
     return handleTagPreview(interaction);
   }
 
-  const code = await getCodeFromContextMenu(interaction);
+  // Only runs use modules; the other tools see main alone.
+  const sources = await getRunSourcesFromContextMenu(interaction);
+  const modules = sources.modules;
+  const code = sources.code || modules[0]?.code || "";
 
   log(
     interaction.user.id,
@@ -173,11 +177,18 @@ async function handleContextMenu(interaction) {
   } else if (interaction.commandName === "bytecodeWOption") {
     createByteModal(interaction, code);
   } else if (interaction.commandName === "compileWOption") {
-    createCompileModal(interaction, code);
+    createCompileModal(interaction, sources.code, modules);
   } else if (interaction.commandName === "compile") {
     await interaction.deferReply({ ephemeral: false });
+    let runCode;
+    try {
+      runCode = buildModuleRun(sources.code, modules);
+    } catch (error) {
+      await interaction.editReply({ content: error.message });
+      return;
+    }
     sendCompileRequestToRoblox(
-      code,
+      runCode,
       interaction.id,
       interaction.token,
       interaction.channelId,

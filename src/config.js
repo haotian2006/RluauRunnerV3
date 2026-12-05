@@ -146,6 +146,8 @@ const ENABLE_DISCORD = envFlag("ENABLE_DISCORD", true);
 const ENABLE_WEB = envFlag("ENABLE_WEB", false);
 
 const STORE_COMPILE_SOURCE = envFlag("STORE_COMPILE_SOURCE", false);
+// Temporary: log each web run's hashed IP with a link to its stored code.
+const LOG_WEB_RUNS = envFlag("LOG_WEB_RUNS", false);
 
 // Status page is off unless set; deliberately no default.
 function loadStatsPassword() {
@@ -300,6 +302,7 @@ module.exports = {
   TRUST_PROXY,
 
   STORE_COMPILE_SOURCE,
+  LOG_WEB_RUNS,
   STATS_PASSWORD,
   PLAYGROUND_URL,
   COMPILE_SOURCE_TTL_MS: envNumber(

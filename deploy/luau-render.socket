@@ -1,0 +1,13 @@
+# Only luau-bot may connect; everyone else goes through the rate-limited /render route.
+[Unit]
+Description=Socket for the Luwa render service
+
+[Socket]
+ListenStream=/run/luau-render.sock
+SocketUser=luau-bot
+SocketGroup=luau-bot
+SocketMode=0600
+Accept=no
+
+[Install]
+WantedBy=sockets.target

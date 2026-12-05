@@ -19,6 +19,12 @@ test("--!nosandbox is only read from the leading hot comments", () => {
   assert.equal(parseHotComments("print(1)\n--!nosandbox").nosandbox, false);
 });
 
+test("hot comments split lines like Luau and LuauBot, including a bare \\r", () => {
+  assert.equal(parseHotComments("--!native\r--!nosandbox\rprint(1)").nosandbox, true);
+  assert.equal(parseHotComments("--!native\r\n--!nosandbox\r\nprint(1)").nosandbox, true);
+  assert.equal(parseHotComments("--!optimize 2\r--!native").optimizationLevel, 2);
+});
+
 test("a server only takes tasks of the mode it started with", () => {
   const server = `mode:${Date.now()}`;
   registerRobloxServer(server);

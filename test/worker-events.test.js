@@ -44,7 +44,7 @@ test("a closed stream gets nothing more", () => {
 });
 
 test("the worker socket serves only worker routes", () => {
-  for (const url of ["/getNext", "/respond", "/workerEvents", "/asset/123?size=420", "/github?url=x"]) {
+  for (const url of ["/getNext", "/respond", "/workerEvents", "/asset/123?size=420", "/github?url=x", "/render"]) {
     assert.ok(isWorkerPath(url), url);
   }
   for (const url of ["/", "/status", "/status/data", "/run", "/result/abc", "/source/1", "/stats", "/GETNEXT"]) {

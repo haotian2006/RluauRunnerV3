@@ -1,5 +1,6 @@
 const { logBot } = require("../../log");
 const { requireSecret } = require("../middleware");
+const { downloadAsset } = require("../../github/roblox");
 
 const THUMBNAIL_SIZES = [30, 42, 50, 75, 110, 140, 150, 250, 420, 512, 700];
 const DEFAULT_SIZE = 420;
@@ -133,7 +134,96 @@ async function downloadImage(url) {
   return bytes;
 }
 
+// For fromInstance: the engine refuses to load meshes the worker account doesn't own.
+const MAX_MESH_BYTES = 8 * 1024 * 1024;
+const MESH_CACHE_BYTES = 64 * 1024 * 1024;
+const MESH_CACHE_ENTRIES = 256;
+const MAX_MESH_DOWNLOADS = 4;
+// Shares the Open Cloud key with io.import and /import/roblox, so scripts can't use it all up.
+const meshLimit = { perMinute: 60, backoffMs: 30 * 1000 };
+const meshCache = new Map(); // id -> { bytes | status+message, expires }
+const meshInFlight = new Map();
+const meshStarts = [];
+let meshCacheBytes = 0;
+let meshDownloads = 0;
+let meshBackoffUntil = 0;
+
+function meshWait(now) {
+  while (meshStarts.length && meshStarts[0] <= now - 60 * 1000) meshStarts.shift();
+  const windowWait = meshStarts.length >= meshLimit.perMinute ? meshStarts[0] + 60 * 1000 - now : 0;
+  return Math.max(windowWait, meshBackoffUntil - now, 0);
+}
+
+function rememberMesh(id, entry, ttl) {
+  const old = meshCache.get(id);
+  if (old?.bytes) meshCacheBytes -= old.bytes.length;
+  meshCache.delete(id);
+  const size = entry.bytes?.length ?? 0;
+  while (meshCache.size > 0 && (meshCache.size >= MESH_CACHE_ENTRIES || meshCacheBytes + size > MESH_CACHE_BYTES)) {
+    const [oldestId, oldest] = meshCache.entries().next().value;
+    if (oldest.bytes) meshCacheBytes -= oldest.bytes.length;
+    meshCache.delete(oldestId);
+  }
+  meshCache.set(id, { ...entry, expires: Date.now() + ttl });
+  meshCacheBytes += size;
+}
+
+async function fetchMesh(id) {
+  meshDownloads++;
+  try {
+    const bytes = await downloadAsset(id, MAX_MESH_BYTES);
+    if (!bytes.toString("latin1", 0, 8).startsWith("version ")) {
+      const entry = { status: 415, message: `asset ${id} isn't a mesh` };
+      rememberMesh(id, entry, FAILED_TTL_MS);
+      return entry;
+    }
+    const entry = { bytes };
+    rememberMesh(id, entry, RESOLVED_TTL_MS);
+    return entry;
+  } catch (err) {
+    const status = Number.isInteger(err.status) ? err.status : 502;
+    const entry = { status, message: status === 502 ? "Mesh download failed" : err.message };
+    if (status === 503) meshBackoffUntil = Date.now() + meshLimit.backoffMs;
+    else rememberMesh(id, entry, FAILED_TTL_MS);
+    logBot("Assets", `mesh ${id} failed: ${err.message}`);
+    return entry;
+  } finally {
+    meshDownloads--;
+  }
+}
+
 function registerAssetRoutes(app) {
+  app.get("/mesh/:id", requireSecret, async (req, res) => {
+    const { id } = req.params;
+    if (!ID_PATTERN.test(id)) {
+      return res.status(400).json({ message: "Invalid asset id" });
+    }
+    let entry = meshCache.get(id);
+    if (!entry || entry.expires <= Date.now()) {
+      let pending = meshInFlight.get(id);
+      if (!pending) {
+        if (meshDownloads >= MAX_MESH_DOWNLOADS) {
+          return res.status(503).set("Retry-After", "1").json({ message: "Mesh downloads are busy" });
+        }
+        const now = Date.now();
+        const wait = meshWait(now);
+        if (wait > 0) {
+          return res.status(429).set("Retry-After", String(Math.ceil(wait / 1000)))
+            .json({ message: "Too many mesh downloads, try again shortly" });
+        }
+        meshStarts.push(now);
+        pending = fetchMesh(id).finally(() => meshInFlight.delete(id));
+        meshInFlight.set(id, pending);
+      }
+      entry = await pending;
+    }
+    if (!entry.bytes) {
+      return res.status(entry.status).json({ message: entry.message });
+    }
+    res.setHeader("Content-Type", "application/octet-stream");
+    res.send(entry.bytes);
+  });
+
   // Worker-only: the bot's IP would get throttled by Roblox if this were an open proxy.
   app.get("/asset/:id", requireSecret, async (req, res) => {
     const { id } = req.params;
@@ -171,4 +261,4 @@ function registerAssetRoutes(app) {
   });
 }
 
-module.exports = { registerAssetRoutes, snapSize, _resolved: resolved, _pacing: pacing };
+module.exports = { registerAssetRoutes, snapSize, _resolved: resolved, _pacing: pacing, _meshCache: meshCache, _meshLimit: meshLimit, _resetMeshLimit: () => { meshStarts.length = 0; meshBackoffUntil = 0; } };

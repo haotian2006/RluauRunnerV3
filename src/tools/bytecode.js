@@ -28,6 +28,7 @@ function getByteCodeOptions(code) {
     architecture: aMatch ? aMatch[1] : "x64",
     native: code.indexOf("--!native") !== -1,
     asm: code.indexOf("--!asm") !== -1,
+    ir: code.indexOf("--!ir") !== -1,
     binary: code.indexOf("--!binary") !== -1,
     remarks: code.indexOf("--!remarks") !== -1,
     constants: code.indexOf("--!dump-constants") !== -1,
@@ -37,7 +38,7 @@ function getByteCodeOptions(code) {
   };
   // Binary output is a whole-file encoding, so any mode that prints a listing
   // wins over it.
-  if (options.native || options.asm || options.remarks) {
+  if (options.native || options.asm || options.ir || options.remarks) {
     options.binary = false;
   }
   options.optimizeLevel = Math.max(0, Math.min(2, options.optimizeLevel));
@@ -51,10 +52,12 @@ function byteCodeOptionsToString(options) {
   if (options.remarks && !options.binary) {
     str += "Remarks: Enabled\n";
   }
-  if (options.native || options.asm) {
+  if (options.native || options.asm || options.ir) {
     str += options.asm
       ? "Native Assembly: Enabled\n"
-      : "Native Codegen: Enabled\n";
+      : options.ir
+        ? "Native IR: Enabled\n"
+        : "Native Codegen: Enabled\n";
     str += `Architecture: ${options.architecture}\n`;
   }
   str += `OptimizeLevel: ${options.optimizeLevel}\n`;

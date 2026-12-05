@@ -26,6 +26,11 @@ function installSafetyNets(onFatal = () => process.exit(1)) {
     // State is unknown after this, so hand over to systemd rather than limp on.
     onFatal(error);
   });
+
+  // A signal skips "exit" listeners (page view and activity saves) unless it exits through here.
+  for (const signal of ["SIGTERM", "SIGINT"]) {
+    process.once(signal, () => process.exit(0));
+  }
 }
 
 module.exports = { installSafetyNets, describe };

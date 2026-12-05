@@ -304,6 +304,127 @@ return function(backend, env, createFs, hooks)
 			end,
 		})
 	end
+	do
+		local COLORS = {black = 30, red = 31, green = 32, yellow = 33, blue = 34, purple = 35, cyan = 36, white = 37, reset = 0}
+		local STYLES = {reset = 0, bold = 1, dim = 2}
+		local function format(...)
+			local parts = table.create(select("#", ...))
+			for i = 1, select("#", ...) do
+				local value = select(i, ...)
+				parts[i] = if type(value) == "table" and hooks and hooks.formatValue then hooks.formatValue(value) else tostring(value)
+			end
+			return table.concat(parts, " ")
+		end
+		-- One Discord input is the whole payload, as on the Lune worker.
+		local function read() return env.io.read() end
+		local function show(text) if text ~= nil and text ~= "" then env.print(text) end end
+		local function clip(label)
+			if label == "" then return "(empty)" end
+			if (utf8.len(label) or 81) <= 80 then return label end
+			return string.sub(label, 1, (utf8.offset(label, 78) or 78) - 1) .. "..."
+		end
+		-- nil when buttons can't be shown, so the caller falls back to typed input.
+		local function choose(labels, multi, primary)
+			local discord = env.discord
+			if not discord or #labels + (if multi then 1 else 0) > 25 then return nil end
+			local buttons, picked, done = {}, {}, nil
+			local created = pcall(function()
+				for i, label in labels do
+					local button = discord.button({Label = clip(label), Style = if i == primary then "Primary" else "Secondary", OwnerOnly = true})
+					buttons[i] = button
+					button.Clicked:Connect(function()
+						if not multi then done = done or i; return end
+						picked[i] = not picked[i]
+						pcall(button.Update, button, {Style = if picked[i] then "Success" else "Secondary"})
+					end)
+				end
+				if multi then
+					local finish = discord.button({Label = "Done", Style = "Primary", OwnerOnly = true})
+					table.insert(buttons, finish)
+					finish.Clicked:Connect(function() done = true end)
+				end
+			end)
+			if created then
+				while done == nil do env.task.wait() end
+			end
+			for _, button in buttons do pcall(button.Destroy, button) end
+			if not created then return nil end
+			if not multi then return done end
+			local indices = {}
+			for i in labels do if picked[i] then table.insert(indices, i) end end
+			return indices
+		end
+		local function typedChoice(options, multi)
+			local lines = {}
+			for i, label in options do lines[i] = `{i}. {label}` end
+			show(table.concat(lines, "\n"))
+			while true do
+				show(if multi then "Type the numbers to pick, separated by commas:" else `Type a number from 1 to {#options}:`)
+				local input = read()
+				if input == nil then return nil end
+				local picked, valid = {}, true
+				for part in string.gmatch(input, "[^,%s]+") do
+					local n = tonumber(part)
+					if not n or n % 1 ~= 0 or n < 1 or n > #options then valid = false; break end
+					if not table.find(picked, n) then table.insert(picked, n) end
+				end
+				table.sort(picked)
+				if valid and multi then return picked end
+				if valid and #picked == 1 then return picked[1] end
+			end
+		end
+		local function prompt(kind, message, extra)
+			kind = if kind == nil then "text" else kind
+			assert(message == nil or type(message) == "string", "prompt message must be a string")
+			if kind == "text" then
+				assert(extra == nil or type(extra) == "string", "text prompt default must be a string")
+				show(message)
+				local input = read()
+				return if input == nil or input == "" then extra or "" else input
+			elseif kind == "confirm" then
+				assert(extra == nil or type(extra) == "boolean", "confirm prompt default must be a boolean")
+				show(message)
+				local choice = choose({"Yes", "No"}, false, if extra == true then 1 elseif extra == false then 2 else nil)
+				while choice == nil do
+					show("Type y or n:")
+					local input = read()
+					if input == nil then return nil end
+					input = string.lower(input)
+					if input == "" and extra ~= nil then return extra end
+					choice = if input == "y" or input == "yes" then 1 elseif input == "n" or input == "no" then 2 else nil
+				end
+				return choice == 1
+			elseif kind == "select" or kind == "multiselect" then
+				assert(type(extra) == "table" and #extra > 0, `{kind} prompt needs a list of options`)
+				for _, label in extra do assert(type(label) == "string", "prompt options must be strings") end
+				local multi = kind == "multiselect"
+				show(message)
+				local result = choose(extra, multi)
+				if result == nil then result = typedChoice(extra, multi) end
+				return result
+			end
+			error(`invalid prompt kind: {tostring(kind)}`, 2)
+		end
+		modules["@lune/stdio"] = table.freeze({
+			write = function(value) env.io.write(bytes(value)) end,
+			-- The bot's output has no separate stderr.
+			ewrite = function(value) env.io.write(bytes(value)) end,
+			format = format,
+			readLine = read,
+			readToEnd = read,
+			prompt = prompt,
+			color = function(name)
+				local code = COLORS[name]
+				if not code then error(`invalid color: {tostring(name)}`, 2) end
+				return `\27[{code}m`
+			end,
+			style = function(name)
+				local code = STYLES[name]
+				if not code then error(`invalid style: {tostring(name)}`, 2) end
+				return `\27[{code}m`
+			end,
+		})
+	end
 	local loadFs = script and script:FindFirstChild("VirtualFs")
 	-- A supplied factory is used by source-embedded worker bootstraps/tests.
 	createFs = createFs or (loadFs and require(loadFs))

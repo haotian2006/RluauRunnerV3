@@ -107,6 +107,13 @@ async function execute(executablePath, code, args) {
   });
 }
 
+// The old solver can't handle classes, exports, `while/if local` or type functions; the new one
+// reports almost nothing in nonstrict scripts. So only code using that syntax gets the new one.
+const NEW_SYNTAX = /(^|[\s;])(class\s+[A-Za-z_]|export\s+(local|const|function)\b|(while|if)\s+(local|const)\s+[A-Za-z_]|type\s+function\s+[A-Za-z_])/;
+function usesNewSyntax(code) {
+  return NEW_SYNTAX.test(code);
+}
+
 async function analyzeLuau(code, options) {
   if (!fs.existsSync(ROBLOX_TYPES_PATH)) {
     throw new Error("Roblox type definitions are missing. Run `npm run fetch-tools`.");
@@ -128,6 +135,9 @@ async function analyzeLuau(code, options) {
     "analyze",
     "--platform=roblox",
     `--definitions=${ROBLOX_TYPES_PATH}`,
+    "--flag:DebugLuauUserDefinedClasses=true",
+    "--flag:DebugLuauUserDefinedClassesRuntime=true",
+    `--flag:LuauSolverV2=${usesNewSyntax(code)}`,
     "--annotate",
   ]);
   result.output = result.output.replace(/^\[INFO\][^\r\n]*(?:\r?\n|$)/gm, "");
@@ -202,6 +212,7 @@ async function compileLuau(code, options) {
     typeLevel,
     native,
     asm,
+    ir,
     remarks,
     binary,
     architecture,
@@ -212,6 +223,9 @@ async function compileLuau(code, options) {
 
   if (asm) {
     args.push("--codegenasm");
+    args.push(`--target=${architecture}`);
+  } else if (ir) {
+    args.push("--codegenir");
     args.push(`--target=${architecture}`);
   } else if (native) {
     args.push("--codegen");
@@ -229,7 +243,7 @@ async function compileLuau(code, options) {
   args.push("--vector-lib=Vector3");
   args.push("--vector-ctor=new");
   args.push("--vector-type=Vector3");
-  args.push("--fflags=DebugLuauUserDefinedClasses=true,DebugLuauUserDefinedClassesRuntime=true");
+  args.push("--fflags=DebugLuauUserDefinedClasses=true,DebugLuauUserDefinedClassesRuntime=true,DebugLuauBufferVectorFastcalls=true");
 
   return await execute(PATH_TO_COMPILER, code, args);
 }

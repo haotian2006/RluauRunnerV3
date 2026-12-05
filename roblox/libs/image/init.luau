@@ -8,13 +8,14 @@ local render2d = require(script.render2d)
 local raster = require(script.raster)
 local styles = require(script.styles)
 local nativeImage = require(script.native)
+local meshParser = require(script.meshParser)
 local function empty()end
 
 local HttpService = game:GetService("HttpService")
 
 local PNG_SIGNATURE = "\137PNG\r\n\26\n"
 local MAX_DOWNLOAD = 8 * 1024 * 1024
-local MAX_SIDE = 1024
+local MAX_SIDE = 2048
 
 -- PNG bytes always start with the signature, so a leading scheme is unambiguous.
 local function isUrl(str: string): boolean
@@ -98,10 +99,16 @@ local function readCamera(cam)
 	return nil
 end
 
-local function fitCamera(target, parts, fov, aspect)
+local function fitCamera(target, parts, fov, aspect, boundsOf)
 	local pts = {}
 	for _, p in parts do
 		local cf, half = p.CFrame, p.Size / 2
+		if boundsOf then
+			local bcf, bhalf = boundsOf(p)
+			if bcf then
+				cf, half = bcf, bhalf
+			end
+		end
 		for _, c in CORNERS do
 			table.insert(pts, cf * (half * c))
 		end
@@ -164,7 +171,7 @@ local function imageAssetId(obj): string?
 	return parseAssetId(id) or string.match(id, "^rbxthumb://.-id=(%d+)")
 end
 
-return function(println,io,fetchAsset,sandbox)
+return function(println,io,fetchAsset,sandbox,fetchMesh,fetchRender)
 	local Image = {
 		new = Image,
 		fromPng = function(str:string,shouldLog)
@@ -240,6 +247,88 @@ return function(println,io,fetchAsset,sandbox)
 			return img:Resize(Vector2.new(math.max(1, math.round(vec.X * scale)), math.max(1, math.round(vec.Y * scale))))
 		end
 		return img
+	end
+	local function renderOptions(options, who: string)
+		if options == nil then
+			return {}
+		end
+		if type(options) ~= "table" then
+			error(`{who}: arg 2 must be a table of options`, 3)
+		end
+		local out = {}
+		for key, value in options do
+			if type(key) ~= "string" then
+				continue
+			end
+			if typeof(value) == "Color3" then
+				out[key] = "#" .. value:ToHex()
+			elseif type(value) == "string" or type(value) == "number" or type(value) == "boolean" then
+				out[key] = value
+			end
+		end
+		out.type = nil
+		return out
+	end
+	local function rendered(format: string, source, options, who: string)
+		if not fetchRender then
+			error(`{who}: rendering isn't available here`, 3)
+		end
+		local ok, body = fetchRender(format, source, renderOptions(options, who))
+		if not ok then
+			error(`{who}: {body}`, 3)
+		end
+		checkHeader(body)
+		local buf, vec = decoder(body, empty)
+		local img = Image.new(vec)
+		img.imageBuffer = buf
+		return img
+	end
+	Image.latex = function(source: string, options)
+		if type(source) ~= "string" then
+			error("latex: arg 1 must be a string of LaTeX", 2)
+		end
+		return rendered("latex", source, options, "latex")
+	end
+	Image.graph = function(source: string, options)
+		if type(source) ~= "string" then
+			error("graph: arg 1 must be a string of Graphviz DOT", 2)
+		end
+		return rendered("dot", source, options, "graph")
+	end
+	Image.table = function(source, options)
+		if type(source) == "table" then
+			-- nil gaps become "" so each row still encodes as a JSON list.
+			local function width(t)
+				local n = 0
+				for k in t do
+					if type(k) == "number" and k > n and k % 1 == 0 then
+						n = k
+					end
+				end
+				return n
+			end
+			local rows = {}
+			for i = 1, width(source) do
+				local row = source[i]
+				if row == nil then
+					rows[i] = {}
+					continue
+				end
+				if type(row) ~= "table" then
+					error(`table: row {i} must be a table of cells`, 2)
+				end
+				local cells = {}
+				for j = 1, math.min(width(row), 64) do
+					local cell = row[j]
+					cells[j] = if cell == nil then "" elseif type(cell) == "string" then cell else tostring(cell)
+				end
+				rows[i] = cells
+			end
+			source = rows
+		elseif type(source) ~= "string" then
+			error("table: arg 1 must be a Markdown table string or a table of rows", 2)
+		end
+		return rendered("table", source, options, "table")
 	end
 	local function renderTarget(v)
 		if sandbox and sandbox.resolve then
@@ -566,7 +655,7 @@ return function(println,io,fetchAsset,sandbox)
 	local function runCommands(w, width, height, color: buffer?, scale: number?)
 		local s = scale or 1
 		local out = color or buffer.create(width * height * 4)
-		if nativeImage.raster(w, width * s, height * s, out, s) then
+		if nativeImage.raster(w, width * s, height * s, out, s, maybeYield) then
 			return out
 		end
 		lastYield = os.clock()
@@ -576,14 +665,14 @@ return function(println,io,fetchAsset,sandbox)
 		end
 		local big = buffer.create(width * s * height * s * 4)
 		if color then
-			raster.upsample(out, width, height, s, big)
+			raster.upsample(out, width, height, s, big, maybeYield)
 		end
 		raster.run(w.buf, w.n, width * s, height * s, big, w.textures, maybeYield)
 		raster.downsample(big, width, height, s, out, maybeYield)
 		return out
 	end
 
-	local renderGui, decalImage, prefetchDecals, meshGeometry, meshTexture, prefetchMeshes
+	local renderGui, decalImage, prefetchDecals, meshGeometry, meshTexture, prefetchMeshes, fileMeshBounds
 
 	-- o: camCF, fov (degrees), lightDir, background (nil = default, false = none, or a Color3)
 	local function render3dInto(target, root, o, w, h)
@@ -620,11 +709,11 @@ return function(println,io,fetchAsset,sandbox)
 			background, backgroundAlpha = o.background, 1
 		end
 		local fovRad = math.rad(math.clamp(fov or (if camCF then 70 else 40), 1, 120))
-		if not camCF then
-			camCF = fitCamera(target, partsUnder(target), fovRad, w / h)
-		end
 		prefetchDecals(target)
 		prefetchMeshes(target)
+		if not camCF then
+			camCF = fitCamera(target, partsUnder(target), fovRad, w / h, fileMeshBounds)
+		end
 		local s = o.scale or 2
 		local writer = raster.writer()
 		render3d(writer, target, {
@@ -638,7 +727,7 @@ return function(println,io,fetchAsset,sandbox)
 			backgroundAlpha = backgroundAlpha,
 			light = sceneLight(target, o),
 			imageFor = decalImage,
-			meshGeometry = if nativeImage.readMesh then meshGeometry else nil,
+			meshGeometry = if nativeImage.readMesh or fetchMesh then meshGeometry else nil,
 			meshTexture = meshTexture,
 			renderGui = function(gui, gw, gh)
 				local ok, img = pcall(renderGui, gui, Vector2.new(gw, gh))
@@ -852,10 +941,11 @@ return function(println,io,fetchAsset,sandbox)
 		end
 	end
 
-	-- Where luau_native can read meshes (Studio workers) MeshParts draw as real triangles; asset meshes
-	-- load through AssetService first, which only works for meshes this server may load. Else a box.
+	-- Meshes load through AssetService + luau_native where this server may load them, else the bot
+	-- downloads the .mesh and meshParser reads it in Luau (the file is untrusted). A box otherwise.
 	local AssetService = game:GetService("AssetService")
 	local MESH_CACHE_LIMIT = 32
+	local MESH_FETCHES_PER_RENDER = 16
 	local meshes, meshCount = {}, 0
 
 	local function meshKey(part)
@@ -871,46 +961,99 @@ return function(println,io,fetchAsset,sandbox)
 		return if okId and id ~= "" then id else nil
 	end
 
-	local function loadMesh(part, key)
+	local function keepMesh(key, geo)
+		if meshCount >= MESH_CACHE_LIMIT then
+			table.clear(meshes)
+			meshCount = 0
+		end
+		meshes[key] = geo
+		meshCount += 1
+	end
+
+	local function loadMesh(part, key, canFetch)
 		meshes[key] = false
-		local ok, editable = pcall(AssetService.CreateEditableMeshAsync, AssetService, part.MeshContent)
-		if ok and editable then
-			local okRead, geo = pcall(nativeImage.readMesh, editable)
-			editable:Destroy()
-			if okRead and geo then
-				if meshCount >= MESH_CACHE_LIMIT then
-					table.clear(meshes)
-					meshCount = 0
+		if nativeImage.readMesh then
+			-- a MeshPart's MeshContent can hold an object instead of a Uri
+			local okContent, content = pcall(function()
+				return part.MeshContent
+			end)
+			if not (okContent and content and content.Uri and content.Uri ~= "") then
+				content = Content.fromUri(key)
+			end
+			local ok, editable = pcall(AssetService.CreateEditableMeshAsync, AssetService, content)
+			if ok and editable then
+				local okRead, geo = pcall(nativeImage.readMesh, editable)
+				editable:Destroy()
+				if okRead and geo then
+					keepMesh(key, geo)
+					return
 				end
-				meshes[key] = geo
-				meshCount += 1
+			end
+		end
+		local id = fetchMesh and canFetch and parseAssetId(key)
+		if not id then
+			return
+		end
+		local okFetch, bytes = fetchMesh(id)
+		if okFetch and type(bytes) == "string" then
+			local geo = meshParser.parse(bytes, maybeYield)
+			if geo then
+				keepMesh(key, geo)
 			end
 		end
 	end
 
 	meshGeometry = function(part)
 		-- an EditableMesh-backed MeshPart reads directly, and may change between renders
-		local ok, geo = pcall(nativeImage.readMesh, part)
-		if ok and geo then
-			return geo
+		if nativeImage.readMesh and part:IsA("MeshPart") then
+			local ok, geo = pcall(nativeImage.readMesh, part)
+			if ok and geo then
+				return geo
+			end
 		end
 		local key = meshKey(part)
 		return key and meshes[key] or nil
 	end
 
+	-- A FileMesh draws at the mesh's own size times Scale plus Offset, not the part's Size.
+	fileMeshBounds = function(part)
+		local m = part:FindFirstChildWhichIsA("DataModelMesh")
+		if not (m and m:IsA("SpecialMesh") and m.MeshType == Enum.MeshType.FileMesh) then
+			return nil
+		end
+		local geo = meshGeometry(m)
+		if not geo then
+			return nil
+		end
+		local lo, hi = Vector3.one * math.huge, -Vector3.one * math.huge
+		for _, p in geo.positions do
+			local v = Vector3.new(p[1], p[2], p[3]) * m.Scale + m.Offset
+			lo, hi = lo:Min(v), hi:Max(v)
+		end
+		if lo.X > hi.X then
+			return nil
+		end
+		return part.CFrame * CFrame.new((lo + hi) / 2), (hi - lo) / 2
+	end
+
 	prefetchMeshes = function(root)
-		if not nativeImage.readMesh then
+		if not (nativeImage.readMesh or fetchMesh) then
 			return
 		end
-		local pending, started = 0, {}
+		local pending, started, fetches = 0, {}, 0
 		local function visit(d)
-			if d:IsA("MeshPart") then
+			if d:IsA("MeshPart") or (d:IsA("SpecialMesh") and d.MeshType == Enum.MeshType.FileMesh) then
 				local key = meshKey(d)
 				if key and meshes[key] == nil and not started[key] then
 					started[key] = true
 					pending += 1
+					fetches += 1
+					local canFetch = fetches <= MESH_FETCHES_PER_RENDER
 					task.spawn(function()
-						pcall(loadMesh, d, key)
+						pcall(loadMesh, d, key, canFetch)
+						if meshes[key] == false then
+							meshes[key] = nil
+						end
 						pending -= 1
 					end)
 				end
@@ -928,7 +1071,11 @@ return function(println,io,fetchAsset,sandbox)
 
 	meshTexture = function(part)
 		local id
-		local appearance = part:FindFirstChildOfClass("SurfaceAppearance")
+		local special = part:FindFirstChildWhichIsA("DataModelMesh")
+		if special and special:IsA("SpecialMesh") and special.MeshType == Enum.MeshType.FileMesh then
+			id = parseAssetId(special.TextureId)
+		end
+		local appearance = not id and part:FindFirstChildOfClass("SurfaceAppearance")
 		if appearance then
 			local ok, map = pcall(function()
 				return appearance.ColorMap
@@ -1004,7 +1151,9 @@ return function(println,io,fetchAsset,sandbox)
 				end
 			end
 		end
-		if target.Enabled then
+		if target:IsA("BasePlayerGui") then
+			walk(target)
+		elseif target.Enabled then
 			table.insert(list, { target, 0 })
 			walk(target)
 		end
@@ -1017,17 +1166,17 @@ return function(println,io,fetchAsset,sandbox)
 		return list
 	end
 
-	renderGui = function(target, size)
+	renderGui = function(target, size, destination)
 		local w, h
-		local abs = target.AbsoluteSize
+		local abs = if target:IsA("BasePlayerGui") then Vector2.new(800, 600) else target.AbsoluteSize
 		w, h = if size then size.X else abs.X, if size then size.Y else abs.Y
-		if target:IsA("LayerCollector") then
+		if target:IsA("LayerCollector") or target:IsA("BasePlayerGui") then
 			if w < 1 or h < 1 then
 				w, h = 800, 600
 			end
 			w, h = math.clamp(math.floor(w), 1, MAX_SIDE), math.clamp(math.floor(h), 1, MAX_SIDE)
-			local buf = buffer.create(w * h * 4)
-			local layers = if target:IsA("ScreenGui") then screenLayers(target) elseif target.Enabled then { { target } } else {}
+			local buf = destination or buffer.create(w * h * 4)
+			local layers = if target:IsA("ScreenGui") or target:IsA("BasePlayerGui") then screenLayers(target) elseif target.Enabled then { { target } } else {}
 			for _, entry in layers do
 				local layer = entry[1]
 				local scratch = Instance.new("ScreenGui")
@@ -1085,6 +1234,16 @@ return function(println,io,fetchAsset,sandbox)
 			error(`{name}: arg 2 must be a table of options`, 3)
 		end
 		options = options or {}
+		local view
+		if sandbox and sandbox.gameView then
+			view = sandbox.gameView(root)
+		elseif not sandbox and root == game then
+			local player = game:GetService("Players").LocalPlayer
+			view = { workspace = workspace, gui = player and player:FindFirstChildOfClass("PlayerGui") }
+		end
+		if view then
+			root = view.workspace
+		end
 		local target = renderTarget(root)
 		if not target then
 			error(`{name}: arg 1 must be workspace or an Instance from this run`, 3)
@@ -1093,8 +1252,8 @@ return function(println,io,fetchAsset,sandbox)
 		if size ~= nil and typeof(size) ~= "Vector2" then
 			error(`{name}: Size must be a Vector2`, 3)
 		end
-		local spec = { target = target, root = root, size = size }
-		if target:IsA("GuiBase2d") and not target:IsA("ViewportFrame") then
+		local spec = { target = target, root = root, size = size, overlay = view and view.gui }
+		if (target:IsA("GuiBase2d") or target:IsA("BasePlayerGui")) and not target:IsA("ViewportFrame") then
 			spec.gui = true
 			return spec
 		end
@@ -1157,6 +1316,9 @@ return function(println,io,fetchAsset,sandbox)
 		end
 		local out = Image.new(Vector2.new(spec.w, spec.h))
 		out.imageBuffer = render3dInto(spec.target, spec.root, spec.o, spec.w, spec.h)
+		if spec.overlay then
+			renderGui(spec.overlay, out.Size, out.imageBuffer)
+		end
 		return out
 	end
 

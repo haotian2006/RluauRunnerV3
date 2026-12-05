@@ -16,6 +16,10 @@ const {
 } = require("../../metrics");
 const { getMaxWorkers } = require("../../profiles");
 const { storeStats } = require("../../sourceStore");
+const { shareStoreStats } = require("../../shareStore");
+const { previewStats } = require("../../sharePreview");
+const { pageViewSeries, pageViewStats } = require("../../pageViews");
+const { activitySeries } = require("../../dailyActivity");
 const {
   ActiveRobloxTasks,
   DispatchedTasks,
@@ -41,6 +45,7 @@ const DAY_MS = 24 * HOUR_MS;
 const GUILD_ROWS = 25;
 const REFRESH_SECONDS = 1;
 const CHART_BUCKETS = 24;
+const DAILY_BUCKETS = 30;
 
 function formatDuration(ms) {
   const seconds = Math.floor(ms / 1000);
@@ -81,6 +86,7 @@ function collect(now = Date.now()) {
   const commands = windows("command", now);
   const limited = windows("limited", now);
   const errors = windows("error", now);
+  const shares = windows("share", now);
 
   const workers = Object.values(RobloxServers);
   const studio = workers.filter((worker) => worker.kind === "studio");
@@ -158,10 +164,18 @@ function collect(now = Date.now()) {
       runsPerHour: histogram("run", HOUR_MS, CHART_BUCKETS, now),
       webPerHour: histogram("web", HOUR_MS, CHART_BUCKETS, now),
       cpu: load.history,
+      daily: {
+        discord: activitySeries("discord", DAILY_BUCKETS, now),
+        web: activitySeries("web", DAILY_BUCKETS, now),
+        pageViews: pageViewSeries(DAILY_BUCKETS, now),
+        shares: activitySeries("shares", DAILY_BUCKETS, now),
+      },
     },
     sessions: sessionBreakdown(),
     blocks: listActorBlocks(now),
     store,
+    shares: { events: shares, store: shareStoreStats(), previews: previewStats() },
+    pageViews: pageViewStats(now),
     discord,
     recentErrors: recentErrors(20),
   };
@@ -317,6 +331,37 @@ function rows(stats) {
       ],
     ],
     [
+      "Page views",
+      [
+        ["Today (UTC)", String(stats.pageViews.today)],
+        ["Last 7 days", String(stats.pageViews.week)],
+        ["Last 30 days", String(stats.pageViews.month)],
+        ["Top pages (7 days)", stats.pageViews.topPages.map(([page, n]) => `${page} ${n}`).join(", ") || "-"],
+        ["Linked from (7 days)", stats.pageViews.topSources.map(([source, n]) => `${source} ${n}`).join(", ") || "-"],
+      ],
+    ],
+    [
+      "Short links",
+      [
+        ["Links kept", `${stats.shares.store.entries} (${Math.round(stats.shares.store.ttlMs / DAY_MS)} days each)`],
+        ["On disk", `${formatBytes(stats.shares.store.bytes)} / ${formatBytes(stats.shares.store.budgetBytes)}`],
+        [`Activity (24h)${dayNote}`, breakdown(stats.shares.events.day.byName)],
+        [`Activity (48h)${twoDayNote}`, String(stats.shares.events.twoDay.total)],
+        [
+          "Previews drawn",
+          stats.shares.previews.renderer
+            ? `${stats.shares.previews.rendered} since start, ${stats.shares.previews.cached} in memory`
+            : "renderer missing",
+        ],
+        [
+          "Render time",
+          stats.shares.previews.averageMs === null
+            ? "-"
+            : `${stats.shares.previews.averageMs} ms average, ${stats.shares.previews.slowestMs} ms slowest`,
+        ],
+      ],
+    ],
+    [
       "Blocks",
       stats.blocks.length
         ? stats.blocks.map((block) => [
@@ -354,7 +399,9 @@ function barPath(x, y, width, height) {
   );
 }
 
-function barChart(series, { label, describe }) {
+// unit "h": one bar per hour, ending now; "d": one bar per UTC day, ending today.
+function barChart(series, { label, describe, unit = "h" }) {
+  const per = unit === "d" ? "day" : "hour";
   const max = Math.max(1, ...series.map((point) => point.count));
   const width =
     (CHART_WIDTH - BAR_GAP * (series.length - 1)) / series.length;
@@ -379,16 +426,16 @@ function barChart(series, { label, describe }) {
       const x = index * (width + BAR_GAP) + width / 2;
       const anchor =
         index === 0 ? "start" : index === series.length - 1 ? "end" : "middle";
-      const hours = series.length - index - 1;
-      const text = hours === 0 ? "now" : `-${hours}h`;
+      const back = series.length - index - 1;
+      const text = back === 0 ? (unit === "d" ? "today" : "now") : `-${back}${unit}`;
       return `<text x="${x.toFixed(1)}" y="${CHART_HEIGHT - 4}" text-anchor="${anchor}" class="tick">${text}</text>`;
     })
     .join("");
 
   return `<figure class="chart">
-<figcaption>${escapeHtml(label)} <span class="peak">peak ${max}/h</span></figcaption>
+<figcaption>${escapeHtml(label)} <span class="peak">peak ${max}/${unit === "d" ? "day" : "h"}</span></figcaption>
 <svg viewBox="0 0 ${CHART_WIDTH} ${CHART_HEIGHT}" width="100%" height="${CHART_HEIGHT}"
-     role="img" aria-label="${escapeHtml(label)}, peak ${max} per hour">
+     role="img" aria-label="${escapeHtml(label)}, peak ${max} per ${per}">
 <g class="bars">${bars}</g>
 <line x1="0" y1="${plotHeight}" x2="${CHART_WIDTH}" y2="${plotHeight}" class="axis"/>
 ${ticks}
@@ -428,7 +475,27 @@ function chartsFor(stats) {
       label: "Web requests per hour",
       describe: (point) => `${hourOf(point)}: ${point.count} requests`,
     }) +
-    sparkline(stats.charts.cpu, { label: "CPU, last 10 minutes" })
+    sparkline(stats.charts.cpu, { label: "CPU, last 10 minutes" }) +
+    dailyChartsFor(stats.charts.daily)
+  );
+}
+
+function dailyChartsFor(daily) {
+  const dayOf = (point) =>
+    new Date(point.at).toLocaleDateString([], { month: "short", day: "numeric", timeZone: "UTC" });
+  const total = (series) => series.reduce((sum, point) => sum + point.count, 0);
+  const chart = (series, label, noun) =>
+    barChart(series, {
+      unit: "d",
+      label: `${label} (${total(series)} in ${series.length} days)`,
+      describe: (point) => `${dayOf(point)}: ${point.count} ${noun}`,
+    });
+  return (
+    `<h2 class="charts-head">Last ${daily.discord.length} days</h2>` +
+    chart(daily.discord, "Discord runs per day", "runs") +
+    chart(daily.web, "Playground runs per day", "runs") +
+    chart(daily.pageViews, "Docs page views per day", "views") +
+    chart(daily.shares, "Short links made per day", "links")
   );
 }
 
@@ -461,6 +528,7 @@ const STYLE = `
   figure.chart { margin: 0 0 18px; max-width: 760px; }
   figcaption { color: #666; margin-bottom: 4px; }
   .peak { color: #999; }
+  .charts-head { font-size: 15px; margin: 26px 0 10px; }
   .bars path { fill: var(--series); }
   .bars rect.empty { fill: #d8d8d8; }
   .axis { stroke: #e3e3e3; stroke-width: 1; }

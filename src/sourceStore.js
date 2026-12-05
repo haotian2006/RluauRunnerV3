@@ -1,5 +1,4 @@
 const fs = require("fs");
-const os = require("os");
 const path = require("path");
 const zstd = require("zstd-napi");
 
@@ -14,7 +13,10 @@ const {
 const { logBot } = require("./log");
 const { generateUUID } = require("./util");
 
-const STORE_DIR = path.join(os.tmpdir(), "rluau-sources");
+const STORE_DIR = process.env.COMPILE_SOURCE_DIR || path.join(
+  process.env.STATE_DIRECTORY || path.join(__dirname, "..", "data"),
+  "compile-sources",
+);
 const SWEEP_INTERVAL_MS = 1000 * 60 * 5;
 const SOURCE_EXT = ".luau.zst";
 // Pre-packing format: nothing writes it and readSource can't read it.
@@ -68,8 +70,7 @@ function evictUntilUnderBudget() {
 }
 
 /**
- * Remove files no live entry points at (a restart orphans them all). Age decides, since another
- * process may share the dir; pre-packed files always go.
+ * Remove untracked files past the TTL; pre-packed files always go.
  * @returns {{ removed: number, bytes: number }}
  */
 function purgeStaleFiles(now = Date.now()) {
@@ -117,6 +118,38 @@ function purgeStaleFiles(now = Date.now()) {
 
 function ensureSweeping() {
   if (sweepTimer) return;
+  // Rebuild only public id lookups; Discord interaction tokens stay in memory.
+  let names = [];
+  try {
+    names = fs.readdirSync(STORE_DIR);
+  } catch (err) {
+    if (err.code !== "ENOENT") logBot("Source Store", `failed to restore: ${err.message}`);
+  }
+  const restored = [];
+  const now = Date.now();
+  for (const name of names) {
+    if (!/^[0-9a-fA-F-]{1,64}\.luau\.zst$/.test(name)) continue;
+    const id = name.slice(0, -SOURCE_EXT.length);
+    const filePath = path.join(STORE_DIR, name);
+    try {
+      const stat = fs.lstatSync(filePath);
+      if (!stat.isFile() || stat.size > COMPILE_SOURCE_MAX_BYTES + 1024) continue;
+      const expiresAt = stat.mtimeMs + COMPILE_SOURCE_TTL_MS;
+      if (expiresAt <= now) {
+        rememberExpired(id);
+        continue;
+      }
+      restored.push({ id, token: null, filePath, bytes: stat.size, expiresAt });
+    } catch (err) {
+      logBot("Source Store", `failed to restore ${id}: ${err.message}`);
+    }
+  }
+  restored.sort((a, b) => a.expiresAt - b.expiresAt);
+  for (const entry of restored) {
+    entries.set(entry.id, entry);
+    totalBytes += entry.bytes;
+  }
+  evictUntilUnderBudget();
   purgeStaleFiles();
   sweepTimer = setInterval(() => {
     sweep();
@@ -168,8 +201,8 @@ function storeSource(token, source) {
   const id = generateUUID();
   const filePath = path.join(STORE_DIR, `${id}${SOURCE_EXT}`);
   try {
-    fs.mkdirSync(STORE_DIR, { recursive: true });
-    fs.writeFileSync(filePath, packed);
+    fs.mkdirSync(STORE_DIR, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(filePath, packed, { mode: 0o600, flag: "wx" });
   } catch (err) {
     logBot("Source Store", `failed to write ${id}: ${err.message}`);
     return null;
@@ -239,6 +272,8 @@ function storeStats() {
     budgetBytes: COMPILE_SOURCE_TOTAL_BYTES,
   };
 }
+
+if (enabled()) ensureSweeping();
 
 module.exports = {
   STORE_DIR,

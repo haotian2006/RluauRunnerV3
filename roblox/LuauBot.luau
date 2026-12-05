@@ -5,7 +5,6 @@ local DEFAULT_TIMEOUT = 25 -- seconds
 local EXECUTION_SETTLE_DELAY = 1 -- seconds
 local MAX_STR_HEIGHT = 25
 local MAX_STR_HEIGHT_WEB = 100
-local MAX_RESPONSES_BEFORE_TIMEOUT = 50
 local FILE_CHUNK_SIZE = 1024 * 90
 local MAX_FILE_SIZE = 10 * 1024 * 1024
 local MAX_WRITE_FILES = 8
@@ -294,6 +293,55 @@ local function fetchAsset(id: string, size: number?): (boolean, string)
 	return false, `asset {id} download failed`
 end
 
+local function fetchMesh(id: string): (boolean, string)
+	if type(id) ~= "string" or not string.match(id, "^%d+$") or #id > 20 then
+		return false, "bad mesh id"
+	end
+	local ok, res = pcall(outputRequest, {
+		Url = `{IP}/mesh/{id}`,
+		Method = "GET",
+		Headers = { ["x-secret-token"] = SecretToken },
+	})
+	if not ok then
+		return false, `mesh download failed: {res}`
+	end
+	if res.StatusCode ~= 200 then
+		local decoded, body = pcall(HttpService.JSONDecode, HttpService, res.Body)
+		return false, if decoded and type(body) == "table" and type(body.message) == "string" then body.message else `HTTP {res.StatusCode}`
+	end
+	return true, res.Body
+end
+
+-- The worker secret skips /render's per-caller limit, so each run gets its own cap.
+local MAX_RENDERS_PER_RUN = 30
+local function makeRenderFetcher(runId: string)
+	local used = 0
+	return function(format: string, source: any, options: { [string]: any }): (boolean, string)
+		used += 1
+		if used > MAX_RENDERS_PER_RUN then
+			return false, `at most {MAX_RENDERS_PER_RUN} renders per run`
+		end
+		local encoded, body = pcall(HttpService.JSONEncode, HttpService, { format = format, source = source, options = options })
+		if not encoded then
+			return false, "the source and options must be plain text, numbers and tables"
+		end
+		local ok, res = pcall(outputRequest, {
+			Url = `{IP}/render`,
+			Method = "POST",
+			Headers = { ["x-secret-token"] = SecretToken, ["Content-Type"] = "application/json", ["x-render-run"] = tostring(runId) },
+			Body = body,
+		})
+		if not ok then
+			return false, `render request failed: {res}`
+		end
+		if res.StatusCode ~= 200 then
+			local decoded, reply = pcall(HttpService.JSONDecode, HttpService, res.Body)
+			return false, if decoded and type(reply) == "table" and type(reply.error) == "string" then reply.error else `HTTP {res.StatusCode}`
+		end
+		return true, res.Body
+	end
+end
+
 local function fetchRepo(url: string): (boolean, string)
 	local ok, res = pcall(outputRequest, {
 		Url = `{IP}/github?url={HttpService:UrlEncode(url)}`,
@@ -379,22 +427,117 @@ local function truncateString(inputString, maxHeight)
 	end
 end
 
+local function readTimeout(env, fallback)
+	local value = rawget(env, "TIMEOUT")
+	return if type(value) == "number" and value == value then value else fallback
+end
+
+-- "raw" fields hand run code the real table.
+local THREAD_FIELDS = table.freeze({
+	module = true,
+	isweb = true,
+	stopped = true,
+	start = true,
+	inputs = true,
+	output = "raw",
+	files = true,
+})
+-- Each view's closures hold its source, so weak keys alone would never let it go.
+local readOnlyViews = setmetatable({}, { __mode = "kv" })
+
+local function readOnlyView(source, fields)
+	if type(source) ~= "table" then
+		return source
+	end
+	local view = readOnlyViews[source]
+	if view then
+		return view
+	end
+	local function visible(key)
+		return fields == nil or fields[key] ~= nil
+	end
+	local function read(key, value)
+		return if fields and fields[key] == "raw" then value else readOnlyView(value)
+	end
+
+	view = table.freeze(setmetatable({}, table.freeze({
+		__index = function(_, key)
+			return if visible(key) then read(key, rawget(source, key)) else nil
+		end,
+		__newindex = function()
+			error("this table is read-only", 2)
+		end,
+		__len = function()
+			return rawlen(source)
+		end,
+		__iter = function()
+			local key
+			return function()
+				local value
+				repeat
+					key, value = next(source, key)
+				until key == nil or visible(key)
+				if key == nil then
+					return nil
+				end
+				return key, read(key, value)
+			end
+		end,
+	})))
+	readOnlyViews[source] = view
+	return view
+end
+
+-- Run code can put anything in its output (holes, non-strings, a metatable), so read it raw.
+local function outputLines(output, maxHeight)
+	local last = rawlen(output)
+	local first = if maxHeight then math.max(1, last - maxHeight * 4 + 1) else 1
+	local lines = {}
+	for i = first, last do
+		local line = rawget(output, i)
+		if type(line) == "string" then
+			table.insert(lines, line)
+		end
+	end
+	return if maxHeight then truncateArray(lines, maxHeight) else lines
+end
+
+local function appendOutput(output, text)
+	if not table.isfrozen(output) then
+		rawset(output, rawlen(output) + 1, text)
+	end
+end
+
 local function sendMessageToAll(err)
 	for i, v in Processes do
-		local header = v.env.TIMESTAMP == false and "" or string.format(`[%.3f] `, os.clock() - v.start)
-		table.insert(v.output, createText(`{header}{err}\n`, 3))
+		local header = rawget(v.env, "TIMESTAMP") == false and "" or string.format(`[%.3f] `, os.clock() - v.start)
+		appendOutput(v.output, createText(`{header}{err}\n`, 3))
 	end
 end
 
 local function sendMessageTo(process, err)
 	local v = Processes[process]
 	if v then
-		local header = v.env.TIMESTAMP == false and "" or string.format(`[%.3f] `, os.clock() - v.start)
-		table.insert(v.output, createText(`{header}{err}\n`, 3))
+		local header = rawget(v.env, "TIMESTAMP") == false and "" or string.format(`[%.3f] `, os.clock() - v.start)
+		appendOutput(v.output, createText(`{header}{err}\n`, 3))
 	end
 end
 
-local function tableToString(t, indent, lookup, bypass)
+-- Each value ends in a reset so a run's own color codes stop at the next value, as in Lune.
+local LUNE_RESET = "\27[0m"
+local function luneDim(text)
+	return "\27[2m" .. text .. LUNE_RESET
+end
+local function luneColored(value, text)
+	local kind = type(value)
+	local code = if kind == "number" then 36
+		elseif kind == "boolean" or kind == "nil" then 33
+		elseif kind == "string" then 32
+		else 35
+	return `\27[{code}m{text}{LUNE_RESET}`
+end
+
+local function tableToString(t, indent, lookup, bypass, colors)
 	if type(t) == "table" and not bypass then
 		local str = tostring(t)
 		if not string.find(str, "table:") then
@@ -404,12 +547,14 @@ local function tableToString(t, indent, lookup, bypass)
 
 	lookup = lookup or {}
 	indent = indent or 0
+	local dim = if colors then luneDim else function(text) return text end
 	local indentString = string.rep("  ", indent)
-	local result = "{\n"
+	local result = dim("{") .. "\n"
 	lookup[t] = true
 	local function inner(key, value)
 		local key_ = typeof(key) == "string" and `"{key}"` or tostring(key)
-		result = result .. indentString .. "  [" .. tostring(key_) .. "] = "
+		if colors then key_ = luneColored(key, key_) end
+		result = result .. indentString .. "  " .. dim("[") .. tostring(key_) .. dim("]") .. " " .. dim("=") .. " "
 
 		if type(value) == "table" then
 			if lookup[value] then
@@ -417,9 +562,10 @@ local function tableToString(t, indent, lookup, bypass)
 				return
 			end
 
-			result = result .. tableToString(value, indent + 1, lookup, bypass)
+			result = result .. tableToString(value, indent + 1, lookup, bypass, colors)
 		else
-			result = result .. "" .. tostring(value) .. ",\n"
+			local text = tostring(value)
+			result = result .. (if colors then luneColored(value, text) else text) .. dim(",") .. "\n"
 		end
 	end
 	local array = {}
@@ -433,7 +579,7 @@ local function tableToString(t, indent, lookup, bypass)
 		end
 	end
 
-	result = result .. indentString .. "}\n"
+	result = result .. indentString .. dim("}") .. "\n"
 	return result
 end
 
@@ -577,7 +723,63 @@ if smt then
 end
 
 local GuardedEnvironments = setmetatable({}, { __mode = "k" })
-local function executeCode(id, code, env, thread, delay, m, asFunction)
+-- Imports equal to these stay unassigned: assigning a global turns off the compiler's builtin
+-- fast calls for it (about 5x slower on the workers).
+local BUILTIN_GLOBALS = table.freeze({
+	math = math, buffer = buffer, vector = vector, bit32 = bit32, string = string, table = table,
+	utf8 = utf8, type = type, typeof = typeof, select = select, assert = assert, tonumber = tonumber,
+	tostring = tostring, rawget = rawget, rawset = rawset, rawequal = rawequal, rawlen = rawlen,
+	ipairs = ipairs, pairs = pairs, next = next, unpack = unpack,
+	Vector3 = Vector3, Vector2 = Vector2, CFrame = CFrame, Color3 = Color3, UDim2 = UDim2, UDim = UDim,
+})
+
+-- Strings are kept, so a name written in one still counts.
+local function withoutComments(code: string): string
+	local parts = {}
+	local i, n = 1, #code
+	local start = 1
+	while i <= n do
+		local c = code:sub(i, i)
+		if c == "-" and code:sub(i + 1, i + 1) == "-" then
+			table.insert(parts, code:sub(start, i - 1))
+			local level = code:match("^%[(=*)%[", i + 2)
+			if level then
+				local _, close = code:find("]" .. level .. "]", i + 2, true)
+				i = (close or n) + 1
+			else
+				i = (code:find("\n", i + 2, true) or n + 1)
+			end
+			start = i
+		elseif c == '"' or c == "'" or c == "`" then
+			i += 1
+			while i <= n do
+				local s = code:sub(i, i)
+				if s == "\\" then
+					i += 2
+				elseif s == c or (s == "\n" and c ~= "`") then
+					i += 1
+					break
+				else
+					i += 1
+				end
+			end
+		elseif c == "[" and code:match("^%[=*%[", i) then
+			local level = code:match("^%[(=*)%[", i)
+			local _, close = code:find("]" .. level .. "]", i + 2 + #level, true)
+			i = (close or n) + 1
+		else
+			i += 1
+		end
+	end
+	table.insert(parts, code:sub(start))
+	return table.concat(parts)
+end
+
+local function namesWord(code: string, word: string): boolean
+	return code:find("%f[%w_]" .. word .. "%f[^%w_]") ~= nil
+end
+
+local function executeCode(id, code, env, thread, delay, m, asFunction, registerFunctionEnvironment)
 	local ownModule = m == nil
 	m = m or Instance.new("ModuleScript")
 	local environments = GuardedEnvironments[thread]
@@ -591,6 +793,7 @@ local function executeCode(id, code, env, thread, delay, m, asFunction)
 		environments[env] = guards
 	end
 	local function guardFactory(factory)
+		if registerFunctionEnvironment then registerFunctionEnvironment(factory) end
 		return function(imports, sync)
 			return factory(imports, sync, guards)
 		end
@@ -603,6 +806,14 @@ local function executeCode(id, code, env, thread, delay, m, asFunction)
 	local checks = ""
 	local usesTypeof = code:find("typeof", 1, true) ~= nil
 	local usesFenv = code:find("getfenv", 1, true) ~= nil
+	-- Registering calls getfenv on the factory, which turns off Luau's fast paths, so only code
+	-- naming getfenv/setfenv/debug pays for it.
+	if registerFunctionEnvironment then
+		local names = withoutComments(code)
+		if not (namesWord(names, "getfenv") or namesWord(names, "setfenv") or namesWord(names, "debug")) then
+			registerFunctionEnvironment = nil
+		end
+	end
 	for k in env do
 		if k == "native" or (guards and (k == "setfenv" or k == "getfenv" or k == "debug")) then
 			continue
@@ -611,6 +822,9 @@ local function executeCode(id, code, env, thread, delay, m, asFunction)
 			continue
 		end
 		if k == "getfenv" and not usesFenv then
+			continue
+		end
+		if BUILTIN_GLOBALS[k] ~= nil and rawequal(env[k], BUILTIN_GLOBALS[k]) then
 			continue
 		end
 		imports ..= `{k} = imports.{k};`
@@ -638,15 +852,23 @@ local function executeCode(id, code, env, thread, delay, m, asFunction)
 		protected ..= "local setfenv, getfenv, debug = __rluauGuards.setfenv, __rluauGuards.getfenv, __rluauGuards.debug;"
 	end
 	local header = #fs == 0 and "" or (table.concat(fs, "\n") .. "\n")
+	
+	-- The unreachable setfenv marks the chunk environment-sensitive, so setfenv on its functions is honoured.
+	if registerFunctionEnvironment and (usesFenv or code:find("setfenv", 1, true)) then
+		header ..= "if false then setfenv() end;"
+	end
 	local src = if asFunction
 		then `{header}return function(imports, __rluauSync, __rluauGuards){imports}{protected}{updates}return function(...) --[[START OF CODE]] {code}\n--[[END OF CODE]]\nend\nend`
 		else `{header}return function(imports, __rluauSync, __rluauGuards){imports}{protected}{updates}return function() return (function (...) --[[START OF CODE]] {code}\n--[[END OF CODE]]\nend)()\n\n\t\t\n\n\tend\nend`
 
-	-- Classes are only allowed at a chunk's top level, and a ModuleScript's runs at require, so
-	-- such code is a loadstring chunk (no native codegen) whose first line does the wrapper's setup.
-	if isolateChunk and code:find("%f[%w_]class%s+[%a_]") then
+	-- export/class are top-level only, so such code runs as a loadstring chunk. Class code goes here
+	-- even when the wrapper compiles: the box failed it with "Incomplete statement" (2026-11-18).
+	local exports = code:find("%f[%w_]export%s+local%f[^%w_]") or code:find("%f[%w_]export%s+const%f[^%w_]")
+		or code:find("%f[%w_]export%s+function%f[^%w_]")
+	if isolateChunk and (exports or code:find("%f[%w_]class%s+[%a_]")) then
 		local _, wrapError = (loadstring :: any)(src)
-		if wrapError and string.find(wrapError, "Cannot declare class", 1, true) then
+		if not wrapError or string.find(wrapError, "Cannot declare class", 1, true)
+			or string.find(wrapError, "'export' may only be applied", 1, true) then
 			local chunk, compileError = (loadstring :: any)(
 				`{header}local imports, __rluauSync, __rluauGuards = __rluauSetup();if __rluauSync then {imports}{updates}end;{protected}--[[START OF CODE]] {code}\n--[[END OF CODE]]`,
 				id
@@ -663,6 +885,7 @@ local function executeCode(id, code, env, thread, delay, m, asFunction)
 					return setup.imports, sync, guards
 				end,
 			})
+			if registerFunctionEnvironment then registerFunctionEnvironment(chunk) end
 			return function(imports, sync)
 				setup.imports, setup.sync = imports, sync
 				return chunk
@@ -696,7 +919,7 @@ local function executeCode(id, code, env, thread, delay, m, asFunction)
 	end
 
 	m:Destroy()
-	table.insert(thread.output, colorsLower.yellow .. "[WARNING] Failed To initialize module. Using loadstring!\n")
+	appendOutput(thread.output, colorsLower.yellow .. "[WARNING] Failed To initialize module. Using loadstring!\n")
 	-- A chunk shares its caller's globals, so each run needs its own table.
 	local chunk, compileError = (loadstring :: any)(src)
 	if not chunk then
@@ -798,6 +1021,14 @@ local function hasHotComment(code, name)
 	return false
 end
 
+-- Needs both the bot's routing flag and the hot comment; never on a Studio worker.
+local function runsUnsandboxed(code, data)
+	if Capabilities or NativeLibrary then
+		return false
+	end
+	return data.nosandbox == true and hasHotComment(code, "nosandbox")
+end
+
 local function runCode(compCode, data)
 	local decodePass, code = decodeZstd(compCode)
 	if not decodePass then
@@ -823,13 +1054,17 @@ local function runCode(compCode, data)
 	local id = "RluauRunnerV3|PROCESS|" .. processID .. "|"
 	local env = {}
 	local hooks = {
+		createDebugInfo = Memory and Memory.createDebugInfo,
 		processId = processID,
 		onCleanup = {},
-		sandbox = not hasHotComment(code, "nosandbox"),
+		sandbox = not runsUnsandboxed(code, data),
 		module = Instance.new("ModuleScript"),
 		source = code, -- what script.Source shows, not the generated wrapper
 		fetchAsset = fetchAsset,
+		fetchMesh = fetchMesh,
+		fetchRender = makeRenderFetcher(processID),
 		fetchRepo = fetchRepo,
+		formatValue = function(value) return tableToString(value) end,
 	}
 	-- The bot's per-run storage token stays in these closures.
 	if type(data.storageToken) == "string" then
@@ -960,6 +1195,19 @@ local function runCode(compCode, data)
 	thread.isweb = isweb
 	local maxHeight = isweb and MAX_STR_HEIGHT_WEB or MAX_STR_HEIGHT
 	local runningThreads = {}
+	hooks.deliverError = function(message, trace)
+		if thread.stopped or not hooks.onError then
+			return
+		end
+		local co = coroutine.create(function()
+			pcall(hooks.onError, message, trace)
+		end)
+		if Memory and thread.memoryCategory then
+			Memory.assign(co, thread.memoryCategory)
+		end
+		table.insert(runningThreads, co)
+		task.spawn(co)
+	end
 	-- Unstarted or self-yielded coroutines run only when resumed, so they don't keep the run alive.
 	local parked = setmetatable({}, { __mode = "k" })
 
@@ -1079,15 +1327,18 @@ local function runCode(compCode, data)
 				local value = tostring(array[i])
 				text ..= value
 			end
-			local noTimeStamp = (env :: any).TIMESTAMP == false
-			table.insert(output, noTimeStamp and text or string.format(`[%.3f] %s\n`, time, text))
+			local noTimeStamp = rawget(env, "TIMESTAMP") == false
+			appendOutput(output, noTimeStamp and text or string.format(`[%.3f] %s\n`, time, text))
 		end,
 		-- Deprecated: use discord.followUpNext().
 		followupnext = function()
 			thread.followUp = true
 		end,
 		writefile = function(data, fileType)
-			fileType = fileType or "output.txt"
+			fileType = if fileType == nil then "output.txt" else fileType
+			if type(fileType) ~= "string" or #fileType == 0 or #fileType > 255 then
+				error("File type must be a non-empty string of at most 255 bytes for writefile", 2)
+			end
 			if type(data) == "buffer" then
 				data = buffer.tostring(data)
 			elseif type(data) ~= "string" then
@@ -1152,9 +1403,13 @@ local function runCode(compCode, data)
 		if not f then
 			return nil, cleanChunkNames(e)
 		end
-		local factory, m = executeCode(chunk, src, env, thread, 0, nil, true)
+		local factory, m = executeCode(chunk, src, env, thread, 0, nil, true, hooks.registerFunctionEnvironment)
 		table.insert(loadModules, m)
 		f = factory(env, registerSync)
+		-- Like Roblox, loaded code shares the script's globals (this turns off the script's fast paths).
+		if isolateChunk and thread.mainFunction then
+			isolateChunk(f, nil, thread.mainFunction)
+		end
 		loadCache[key] = f
 		return f
 	end
@@ -1173,35 +1428,44 @@ local function runCode(compCode, data)
 		local time = os.clock() - start
 		color = color or ""
 		text = (colorsLower[color:lower()] or "") .. tostring(text) .. "\27[0m"
-		local noTimeStamp = (env :: any).TIMESTAMP == false
-		table.insert(
+		local noTimeStamp = rawget(env, "TIMESTAMP") == false
+		appendOutput(
 			thread.output,
 			noTimeStamp and text .. "\n" or (string.format(`[%.3f] %s\n`, time, text .. (newLine and "\n" or "")))
 		)
 	end
-	env.thread = thread
+	env.thread = readOnlyView(thread, THREAD_FIELDS)
 	env.println = function(str, line)
 		str = tostring(str)
 		if not line then
-			table.insert(output, str .. "\n")
-			return #output
+			appendOutput(output, str .. "\n")
+			return rawlen(output)
 		end
 
 		output[line] = str .. "\n"
 		return line
 	end
 
+	local luneColors = type(hooks.source) == "string" and string.find(hooks.source, "@lune/", 1, true) ~= nil
 	env.print = function(...)
 		local text = ""
 		local array = { ... }
 		local length = select("#", ...)
 		local time = os.clock() - start
 		for i = 1, length do
-			local value = type(array[i]) == "table" and tableToString(array[i]) or tostring(array[i])
+			local item = array[i]
+			local value
+			if type(item) == "table" then
+				value = tableToString(item, nil, nil, nil, luneColors)
+			elseif luneColors and type(item) ~= "string" then
+				value = luneColored(item, tostring(item))
+			else
+				value = tostring(item)
+			end
 			text ..= value .. " "
 		end
-		local noTimeStamp = (env :: any).TIMESTAMP == false
-		table.insert(
+		local noTimeStamp = rawget(env, "TIMESTAMP") == false
+		appendOutput(
 			thread.output,
 			noTimeStamp and text .. "\n" or createText(string.format(`[%.3f] %s\n`, time, text))
 		)
@@ -1216,8 +1480,8 @@ local function runCode(compCode, data)
 			local value = type(array[i]) == "table" and tableToString(array[i]) or tostring(array[i])
 			text ..= value .. " "
 		end
-		local noTimeStamp = (env :: any).TIMESTAMP == false
-		table.insert(
+		local noTimeStamp = rawget(env, "TIMESTAMP") == false
+		appendOutput(
 			thread.output,
 			noTimeStamp and createText(text, 2) .. "\n" or createText(string.format(`[%.3f] %s\n`, time, text), 2)
 		)
@@ -1357,7 +1621,7 @@ local function runCode(compCode, data)
 			return false, err
 		end
 		local m
-		fx, m = executeCode(chunk, code, env, thread, 0)
+		fx, m = executeCode(chunk, code, env, thread, 0, nil, nil, hooks.registerFunctionEnvironment)
 		return function()
 			fx = fx(env, registerSync)
 			return fx()
@@ -1373,7 +1637,7 @@ local function runCode(compCode, data)
 		if not fx then
 			return false, err
 		end
-		local factory, m = executeCode(chunk, source, moduleEnv, thread, 0)
+		local factory, m = executeCode(chunk, source, moduleEnv, thread, 0, nil, nil, hooks.registerFunctionEnvironment)
 		table.insert(loadModules, m)
 		return function()
 			return factory(moduleEnv, registerSync)()
@@ -1381,6 +1645,8 @@ local function runCode(compCode, data)
 	end
 
 	env.TIMEOUT = DEFAULT_TIMEOUT
+	-- forceStop runs on a host thread, so not the run's warn or the sandbox's (fires run handlers).
+	local hostWarn = env.warn
 
 	local l_sus, l_err = pcall(function()
 		if loadEnv then
@@ -1409,7 +1675,7 @@ local function runCode(compCode, data)
 	end
 	-- env.error = function(msg, context)
 	-- 	local time = os.clock() - start
-	-- 	local noTimeStamp = (env :: any).TIMESTAMP == false
+	-- 	local noTimeStamp = rawget(env, "TIMESTAMP") == false
 	-- 	table.insert(thread.output, noTimeStamp and createText(msg,3) .. "\n" or createText(string.format(`[%.3f] %s\n`, time, msg), 3))
 	-- 	local running = coroutine.running()
 	-- 	task.defer(coroutine.close, running)
@@ -1439,7 +1705,7 @@ local function runCode(compCode, data)
 		return false
 	end
 	local module
-	fx, module = executeCode(id, code, env, thread, nil, hooks.module)
+	fx, module = executeCode(id, code, env, thread, nil, hooks.module, nil, hooks.registerFunctionEnvironment)
 	thread.module = module
 
 	if isCommand and code:find("%-%-") then
@@ -1458,9 +1724,29 @@ local function runCode(compCode, data)
 	start = thread.start
 	local sus, msg = true, nil
 	thread.running = task.defer(function()
-		sus, msg = pcall(fx, env, registerSync)
-		if sus then
-			sus, msg = pcall(msg)
+		local ok, result = pcall(fx, env, registerSync)
+		local loaded = ok
+		if ok then
+			thread.mainFunction = result
+			ok, result = pcall(result)
+		end
+		if not ok then
+			-- On the run's thread so __tostring and error handlers stay inside its limits.
+			if type(result) ~= "string" then
+				local described, text = pcall(function()
+					return if type(result) == "table" then tableToString(result) else tostring(result)
+				end)
+				result = if described and type(text) == "string" then text else "(error object could not be converted to a string)"
+			end
+			if not result:find("Script timeout: exhausted allowed execution time") then
+				result = cleanChunkNames(result)
+				if hooks.onError then
+					pcall(hooks.onError, result, "")
+				end
+			end
+		end
+		sus, msg = ok, result
+		if loaded then
 			task.wait(EXECUTION_SETTLE_DELAY)
 		end
 	end)
@@ -1473,8 +1759,8 @@ local function runCode(compCode, data)
 	end
 	thread.stopped = false
 	thread.forceStop = function()
-		env.warn("Force Stop Triggered!")
 		thread.stopped = true
+		pcall(hostWarn, "Force Stop Triggered!")
 	end
 	table.insert(runningThreads, thread.running)
 	task.wait(0.5)
@@ -1491,109 +1777,115 @@ local function runCode(compCode, data)
 	end
 	thread.timeOutThread = task.spawn(function()
 		local waitTime = 0
-		local TIMEOUT = env.TIMEOUT
-		while
-			(
+		local TIMEOUT = readTimeout(env, DEFAULT_TIMEOUT)
+		local watched, watchError = pcall(function()
+			while
 				(
-					(os.clock() - thread.start < TIMEOUT or numOfResponses < MAX_RESPONSES_BEFORE_TIMEOUT)
-					and sus
-					and (numRunning() > 0 or (if hooks.sandboxBusy then hooks.sandboxBusy() else foundSignalUsage))
-				) or thread.blocked
-			) and not thread.stopped
-		do
-			TIMEOUT = env.TIMEOUT
-			local outputLength = #thread.output
-			local outStr = table.concat(truncateArray(thread.output, maxHeight))
-			if outStr == "" then
-				outStr = "  "
-			end
-			if lastOutput ~= outStr or hasNewFiles() then
-				local truncated = truncateString(outStr, maxHeight)
-				lastOutput = outStr
-				numOfResponses += 1
-				local followUp = thread.followUp
-				thread.followUp = false
-				local sentAny = false
-				local deferred = false
-				for _, file in thread.files do
-					if lastSentFiles[file.fileType] ~= file.data then
-						local frame, fileType = file.data, file.fileType
-						local followUpNow = not sentAny and followUp or false
-						if not isweb then
-							respondToInteraction(data.token, truncated, frame, true, fileType, nil, followUpNow)
-						elseif framesInFlight < WEB_MAX_FRAMES_IN_FLIGHT then
-							-- The server drops an older frame that lands after a newer one.
-							framesInFlight += 1
-							task.spawn(function()
-								pcall(
-									respondToInteraction,
-									data.token,
-									truncated,
-									frame,
-									true,
-									fileType,
-									nil,
-									followUpNow
-								)
-								framesInFlight -= 1
-							end)
-						else
-							deferred = true
-							continue
+					(
+						os.clock() - thread.start < TIMEOUT
+						and sus
+						and (numRunning() > 0 or (if hooks.sandboxBusy then hooks.sandboxBusy() else foundSignalUsage))
+					) or thread.blocked
+				) and not thread.stopped
+			do
+				TIMEOUT = readTimeout(env, TIMEOUT)
+				local outputLength = rawlen(thread.output)
+				local outStr = table.concat(outputLines(thread.output, maxHeight))
+				if outStr == "" then
+					outStr = "  "
+				end
+				if lastOutput ~= outStr or hasNewFiles() then
+					local truncated = truncateString(outStr, maxHeight)
+					lastOutput = outStr
+					numOfResponses += 1
+					local followUp = thread.followUp
+					thread.followUp = false
+					local sentAny = false
+					local deferred = false
+					for _, file in thread.files do
+						if lastSentFiles[file.fileType] ~= file.data then
+							local frame, fileType = file.data, file.fileType
+							local followUpNow = not sentAny and followUp or false
+							if not isweb then
+								respondToInteraction(data.token, truncated, frame, true, fileType, nil, followUpNow)
+							elseif framesInFlight < WEB_MAX_FRAMES_IN_FLIGHT then
+								-- The server drops an older frame that lands after a newer one.
+								framesInFlight += 1
+								task.spawn(function()
+									pcall(
+										respondToInteraction,
+										data.token,
+										truncated,
+										frame,
+										true,
+										fileType,
+										nil,
+										followUpNow
+									)
+									framesInFlight -= 1
+								end)
+							else
+								deferred = true
+								continue
+							end
+							lastSentFiles[fileType] = frame
+							sentAny = true
 						end
-						lastSentFiles[fileType] = frame
-						sentAny = true
+					end
+					if not sentAny and not deferred then
+						respondToInteraction(data.token, truncated, "", nil, nil, nil, followUp)
 					end
 				end
-				if not sentAny and not deferred then
-					respondToInteraction(data.token, truncated, "", nil, nil, nil, followUp)
-				end
+				local interval = UPDATE_INTERVAL_SCALE(numOfResponses, isweb)
+				local waited = 0
+				repeat
+					waited += task.wait()
+					if thread.inputArrived and (rawlen(thread.output) ~= outputLength or hasNewFiles()) then
+						thread.inputArrived = false
+						break
+					end
+				until waited >= interval or thread.stopped
+				waitTime += waited
 			end
-			local interval = UPDATE_INTERVAL_SCALE(numOfResponses, isweb)
-			local waited = 0
-			repeat
-				waited += task.wait()
-				if thread.inputArrived and (#thread.output ~= outputLength or hasNewFiles()) then
-					thread.inputArrived = false
-					break
-				end
-			until waited >= interval or thread.stopped
-			waitTime += waited
+		end)
+		if not watched then
+			local reason = if type(watchError) == "string" then watchError else typeof(watchError)
+			warn(`[worker] run {processID} watcher failed: {reason}`)
+			thread.stopReason = thread.stopReason or "The run was stopped after an internal error."
+			thread.stopped = true
 		end
 
 		if thread.stopped then
 			sus = false
 			msg = thread.stopReason or "Script was forcefully stopped."
 		end
-		local shouldLog = (env :: any).OUTPUT_LOGS
+		local shouldLog = rawget(env, "OUTPUT_LOGS")
 		if not sus then
-			local str = ((env :: any).TIMESTAMP ~= false) and string.format("[%.3f] ", os.clock() - start) or ""
-			local errorMessage = if type(msg) == "table" then tableToString(msg) else tostring(msg)
+			local str = (rawget(env, "TIMESTAMP") ~= false) and string.format("[%.3f] ", os.clock() - start) or ""
+			local errorMessage = if type(msg) == "string" then msg else "Script was forcefully stopped."
 			if errorMessage:find("Script timeout: exhausted allowed execution time") then
-				table.insert(thread.output, createText(str .. "Script timeout: exhausted allowed execution time", 3))
+				appendOutput(thread.output, createText(str .. "Script timeout: exhausted allowed execution time", 3))
 			else
 				errorMessage = cleanChunkNames(errorMessage)
-				table.insert(thread.output, createText(str .. errorMessage, 3))
-				if hooks.onError then
-					pcall(hooks.onError, errorMessage, "")
-				end
+				appendOutput(thread.output, createText(str .. errorMessage, 3))
 			end
-		elseif (env :: any).TIMESTAMP ~= false then
-			table.insert(
+		elseif rawget(env, "TIMESTAMP") ~= false then
+			appendOutput(
 				thread.output,
 				string.format(`[2;36m[%.3f] %s[0m`, os.clock() - start, `Script Reached its lifespan ({TIMEOUT}s)`)
 			)
 		elseif shouldLog ~= "LOG" and hasRunning() and not thread.stopped then
-			table.insert(thread.output, createText(`Script Reached its max lifespan ({TIMEOUT}s)\n`, 2))
-			table.insert(thread.output, createText(`You can increase it by setting the "TIMEOUT" global`, 2))
+			appendOutput(thread.output, createText(`Script Reached its max lifespan ({TIMEOUT}s)\n`, 2))
+			appendOutput(thread.output, createText(`You can increase it by setting the "TIMEOUT" global`, 2))
 		end
 
 		local time = math.max(0, os.clock() - thread.start - EXECUTION_SETTLE_DELAY)
+		thread.stopped = true
 		pcall(task.cancel, thread.timeOutThread)
 		stopAll()
 		task.wait(0.5)
-		local fileData = table.concat(thread.output)
-		local truncated = truncateString(table.concat(truncateArray(thread.output, maxHeight)), maxHeight)
+		local fileData = table.concat(outputLines(thread.output))
+		local truncated = truncateString(table.concat(outputLines(thread.output, maxHeight)), maxHeight)
 		local log
 		if shouldLog == true then
 			local id, name = data.userId, data.username
@@ -1643,12 +1935,19 @@ local function runCode(compCode, data)
 
 		for _, file in thread.files do
 			if lastSentFiles[file.fileType] ~= file.data then
-				respondToInteraction(data.token, truncated, file.data, true, file.fileType, nil, false)
-				lastSentFiles[file.fileType] = file.data
+				local sent = pcall(respondToInteraction, data.token, truncated, file.data, true, file.fileType, nil, false)
+				if sent then
+					lastSentFiles[file.fileType] = file.data
+				else
+					warn(`[worker] run {processID} final file response failed`)
+				end
 			end
 		end
 
-		respondToInteraction(data.token, truncated, log or "", nil, log and "log.ansi", time, thread.followUp)
+		local sent = pcall(respondToInteraction, data.token, truncated, log or "", nil, log and "log.ansi", time, thread.followUp)
+		if not sent then
+			warn(`[worker] run {processID} final response failed`)
+		end
 
 		Processes[processID] = nil
 		ProcessHooks[processID] = nil
@@ -1871,8 +2170,8 @@ ScriptContext.Error:Connect(function(err, stackTrace)
 	if process then
 		sendMessageTo(process, `{msg}`)
 		local h = ProcessHooks[process]
-		if h and h.onError then
-			pcall(h.onError, msg, cleanChunkNames(stackTrace))
+		if h and h.deliverError then
+			pcall(h.deliverError, msg, cleanChunkNames(stackTrace))
 		end
 	end
 end)

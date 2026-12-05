@@ -15,7 +15,7 @@ return {
 - io.read():string -- yields the thread until `/input` is given.
 - io.writefile(content: string|buffer, filename: string): boolean -- This function makes it so the log file will output the content instead of the log history along with the fi...
 - io.writeimage(value: Image | {Image} | Instance, filename: string?, options: {}?): string -- Writes an image file without converting it yourself, and returns the file name used.
-- io.import(url:string|number):Instance -- Builds a GitHub repository, a Wally package or a public Roblox model into an Instance.
+- io.import(url:string|number):Instance -- Builds a GitHub repository, a gist, a paste, a Wally package or a public Roblox model into an Instance.
 - io.readfile(file:string): (string,string) -- reads a loaded file with write file and returns the content and the file type.
 - io.getoutput(): string -- returns the current output log as a string
 - io.clearoutput() -- Clears the output.
@@ -263,14 +263,16 @@ io.writeimage(workspace, "scene", { Size = Vector2.new(320, 180) })
 ```]] },
 		{ key = "io.import", text = [[
 ### io.import(url:string|number):Instance
-Builds a GitHub repository, a Wally package or a public Roblox model into an Instance.
+Builds a GitHub repository, a gist, a paste, a Wally package or a public Roblox model into an Instance.
 
-- `github.com//`: builds `default.project.json`, or `src/` if there isn't one.
-- `.../tree//` or `.../blob//`: builds that folder or file.
-- `.../releases/download//.rbxm` or `.../releases/latest/download/.rbxm` (`.rbxmx` works too)
-- `raw.githubusercontent.com////`
-- `wally:/@` 
-- ``, `rbxassetid://`, `roblox.com/library/` or `create.roblox.com/store/asset/`: a public Roblox model
+- `github.com/<owner>/<repo>`: builds `default.project.json`, or `src/` if there isn't one.
+- `.../tree/<branch>/<path>` or `.../blob/<branch>/<path>`: builds that folder or file.
+- `.../releases/download/<tag>/<file>.rbxm` or `.../releases/latest/download/<file>.rbxm` (`.rbxmx` works too)
+- `raw.githubusercontent.com/<owner>/<repo>/<branch>/<path>`
+- `gist.github.com/<user>/<gist id>`: one file builds as that script, several as a Folder of them (a ModuleScript if one is `init.luau`). Add `/<revision>` for an older version, or use a `gist.githubusercontent.com/.../raw/<file>` link for one file.
+- `pastebin.com/<paste id>` or `pastebin.com/raw/<paste id>`: a ModuleScript named after the paste
+- `wally:<scope>/<name>@<version>` 
+- `<asset id>`, `rbxassetid://<asset id>`, `roblox.com/library/<asset id>` or `create.roblox.com/store/asset/<asset id>`: a public Roblox model
 
 Only public repositories work, and a build is cached for 10 minutes. A repository can be up to 80 MB, with up to 5000 files (32 MB in all) and 4 MB per file.
 
@@ -289,6 +291,12 @@ local Signal = require(io.import("https://wally.run/package/sleitnick/signal?ver
 Roblox example:
 ```lua
 local Packet = require(io.import(104116977416770))
+```
+
+Gist and Pastebin example:
+```lua
+local observers = require(io.import("https://gist.github.com/Sleitnick/c14be94ae7503b82e87f40eb53734965"))
+print(io.import("https://pastebin.com/raw/0C343n0d").Source)
 ```]] },
 		{ key = "io.readfile", text = [[
 ### io.readfile(file:string): (string,string)
@@ -313,13 +321,16 @@ Creates a new Image object with the specified size.]] },
 Creates a new Image object by decoding the provided PNG data string. You can also pass an `http(s)://` URL to download the PNG.]] },
 		{ key = "Image.fromAsset", text = [[
 ### Image.fromAsset(id:number|string, size:number?): Image
-Downloads a Roblox image asset (`123`, `"rbxassetid://123"` or a `roblox.com/asset/?id=` link) and returns it as an Image. `size` resizes it to fit within `size` pixels (max 1024).]] },
+Downloads a Roblox image asset (`123`, `"rbxassetid://123"` or a `roblox.com/asset/?id=` link) and returns it as an Image. `size` resizes it to fit within `size` pixels (max 2048).]] },
 		{ key = "Image.fromInstance", text = [[
 ### Image.fromInstance(root:Instance, options:{}?): Image
 Renders Roblox instances into an Image.
 
+- **Game view**: `game` renders workspace with CurrentCamera and supported Lighting settings, then overlays LocalPlayer.PlayerGui at the same viewport size.
 - **3D**: `workspace` (uses `workspace.CurrentCamera`), a Model, Part, Folder or ViewportFrame. Models and parts are framed automatically.
-- **UI**: a ScreenGui or any GuiObject. Supports UICorner, UIStroke, UIGradient, layouts, images and text.
+- **UI**: PlayerGui, a ScreenGui or any GuiObject. Supports UICorner, UIStroke, UIGradient, layouts, images and text.
+
+`Size` supports up to 2048 pixels per side; workspace and game default to 640x360. For example: `Image.fromInstance(game, { Size = Vector2.new(1920, 1080) })`.
 
 `options`: `Size: Vector2`, `Camera: Camera | CFrame`, `FieldOfView: number`, `Background: Color3 | false`, `LightDirection: Vector3`, `AntiAliasing: boolean` (default `true`), `Materials: boolean` (`false` draws plain colors instead of material textures).
 
@@ -688,17 +699,22 @@ creates a truth table for the given variables]] },
 ### misc.inspect(value:any):{}
 Returns shallowBytes for the object's own storage and estimatedTotalBytes including
 table keys/values and visible Instance descendants. Shared objects count once and
-cycles are supported. TValue fields/offsets, table capacities, closure/class/object
+cycles are supported. Active TValue fields/offsets, table capacities, closure/class/object
 and Instance layouts, and safe metatable summaries are included. Booleans,
 numbers, integers and Vector3 values show active payload bytes and encoding.
 Integers use decimal strings to retain all 64 bits. Table entries include up to
 64 key/value summaries. Protected metatables stay protected; process addresses,
 object memory bytes and live function references are not exposed.
 
+TValue uses Luau's names: tt, value.n for numbers, value.b for booleans,
+value.v plus extra[0] for Vector3, and value.gc/value.p for pointers. Unused
+members are omitted. Vector2 is 24 bytes (8 payload + 16 userdata header);
+CFrame is 64 bytes (48 + 16), excluding their separate TValue slot and allocator overhead.
+
 Instance estimates include the known base and userdata only; derived fields and
 engine allocations are unknown. estimatePartial flags incomplete estimates.
 Traversal stops after 10,000 references or allocated table slots with
-truncated=true. scannedTableSlots reports the slot budget used. Oversized table
+truncated=true. Oversized table
 entry summaries are skipped with entriesTruncated=true. Metatable scans are
 also capped; an unchecked protection state is conservatively reported as
 protected=true, protectionUnknown=true. Totals exclude

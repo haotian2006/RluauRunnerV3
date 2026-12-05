@@ -107,6 +107,7 @@ STORE_COMPILE_SOURCE=false(OPTIONAL, default false, adds a "see raw" link to res
 COMPILE_SOURCE_TTL_MS=86400000(OPTIONAL, default 86400000 / 24 hours)
 COMPILE_SOURCE_MAX_BYTES=1048576(OPTIONAL, default 1 MB per source)
 COMPILE_SOURCE_TOTAL_BYTES=209715200(OPTIONAL, default 200 MB for all stored sources)
+COMPILE_SOURCE_DIR=(OPTIONAL, default $STATE_DIRECTORY/compile-sources under systemd, otherwise data/compile-sources)
 PLAYGROUND_URL=https://rluwa.com/playground.html(OPTIONAL, blank disables the redirect)
 TRUST_PROXY=false(OPTIONAL, default false)
 WORKER_SOCKET=/run/luau-bot/worker.sock(OPTIONAL, blank disables; Unix socket with only the worker routes)
@@ -225,8 +226,12 @@ worker, but queued work moves to a responsive or replacement worker.
 ## Source links (optional)
 
 With `STORE_COMPILE_SOURCE=true`, every Discord compile writes the source it is
-about to run to `<tmp>/rluau-sources/` and the result embed gains a **see raw**
+about to run to `data/compile-sources/` (or `$STATE_DIRECTORY/compile-sources/`
+under systemd) and the result embed gains a **see raw**
 link. Off by default, since that is user code sitting on the host disk.
+
+Source links survive bot restarts until their TTL or disk budget expires. Set
+`COMPILE_SOURCE_DIR` to choose another persistent directory writable by the bot.
 
 What is stored is what actually ran, not what was typed: a script routed to Lune
 is desugared first ([`src/local/constDesugar.js`](src/local/constDesugar.js)),
@@ -259,7 +264,8 @@ Three limits bound the store, all tunable in `.env`: `COMPILE_SOURCE_TTL_MS`
 (24h default - the link sits in a Discord message forever, so a short TTL means
 most clicks 404), `COMPILE_SOURCE_MAX_BYTES` (1 MB, above which no link is
 offered at all), and `COMPILE_SOURCE_TOTAL_BYTES` (200 MB, oldest evicted
-first). Nothing survives a restart.
+first). Restarting preserves the remaining lifetime and counts restored files
+against the same disk budget.
 
 ## Usage logging (optional)
 

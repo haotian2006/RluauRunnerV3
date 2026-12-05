@@ -7,6 +7,7 @@ local lib = if type(native) == "table" then native else {}
 local encodePng, encodeGif = lib.encodePng, lib.encodeGif
 local convolveSeparable, convolve2D = lib.convolveSeparable, lib.convolve2D
 local rasterize = lib.rasterize
+local rasterizeBand = lib.rasterizeBand
 
 local Native = {}
 
@@ -15,11 +16,39 @@ Native.readMesh = lib.readMeshGeometry
 
 -- Runs a raster.luau writer's commands at width x height and box-filters them by scale into color;
 -- false when Luau has to. Native validates before drawing, so a refusal leaves color untouched.
-function Native.raster(writer, width: number, height: number, color: buffer, scale: number?): boolean
+function Native.raster(writer, width: number, height: number, color: buffer, scale: number?, yield): boolean
 	if not rasterize then
 		return false
 	end
-	return (pcall(rasterize, width, height, writer.buf, writer.n, writer.textures, color, scale or 1))
+	local s = scale or 1
+	local ok, err = pcall(rasterize, width, height, writer.buf, writer.n, writer.textures, color, s)
+	if ok then
+		return true
+	end
+	local function overBudget(message)
+		return type(message) == "string" and string.find(message, "raster: too much work for one call", 1, true) ~= nil
+	end
+	if not rasterizeBand or not overBudget(err) then
+		return false
+	end
+	-- A failed batch must not leave a partially rendered image for the Luau fallback.
+	local staged = buffer.fromstring(buffer.tostring(color))
+	local row, rows = 0, 64
+	local heightOut = height / s
+	while row < heightOut do
+		local last = math.min(row + rows, heightOut)
+		local bandOk, bandError = pcall(rasterizeBand, width, height, writer.buf, writer.n, writer.textures, staged, s, row, last)
+		if bandOk then
+			row = last
+			if yield then yield() else task.wait() end
+		elseif overBudget(bandError) and rows > 1 then
+			rows = math.max(1, rows // 2)
+		else
+			return false
+		end
+	end
+	buffer.copy(color, 0, staged)
+	return true
 end
 
 -- PNG bytes for an Image, or nil when the Luau encoder has to do it.

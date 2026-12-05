@@ -13,8 +13,10 @@ const noSandbox = !ROBLOX_SANDBOX_PATH;
 // Reading or calling these globals disables inlining, and a call marks the env
 // unsafe (no imports/fastcalls). Table keys like `getfenv = "pure"` are fine.
 const FENV_USE = /(?<![\w."'])(getfenv|setfenv)\b(?!\s*=\s*")/;
-// The one sanctioned reference: Sandbox captures the real reader to back its own getfenv override.
-const ALLOWED = /^\s*local realGetfenv = getfenv\s*$/;
+// The one sanctioned reference: Sandbox captures the real functions to back its own overrides.
+const ALLOWED = /^\s*local realGetfenv, realSetfenv = getfenv, setfenv\s*$/;
+// Generated chunk headers carry an unreachable setfenv() as a string, to keep fenv-sensitive compilation.
+const CHUNK_MARKER = '"if false then setfenv() end;"';
 
 function codeLines(source) {
   return source
@@ -32,7 +34,7 @@ for (const [file, location] of Object.entries(SOURCES)) {
 }
 
 test("LuauBot.luau never calls getfenv/setfenv", () => {
-  const source = fs.readFileSync(path.join(ROOT, "LuauBot.luau"), "utf-8");
+  const source = fs.readFileSync(path.join(ROOT, "LuauBot.luau"), "utf-8").replaceAll(CHUNK_MARKER, "");
   assert.doesNotMatch(source, /\b(getfenv|setfenv)\s*\(/);
 });
 

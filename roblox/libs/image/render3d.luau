@@ -96,8 +96,48 @@ do
 	table.insert(CONE, base)
 end
 
-local FACES = { block = BLOCK, wedge = WEDGE, corner = CORNER, cylinder = CYL_X, vcylinder = CYL_Y, zcylinder = CYL_Z, ellipsoid = SPHERE, cone = CONE }
-local NORMALS = { cylinder = CYL_X_N, vcylinder = CYL_Y_N, zcylinder = CYL_Z_N, ellipsoid = SPHERE_N, cone = CONE_N }
+-- Roblox's Head mesh: a cylinder along Y whose top and bottom rims are rounded.
+local HEAD, HEAD_N = {}, {}
+do
+	local BEVEL, ARC_STEPS = 0.45, 4
+	local profile = { { 0, 1, 0, 1 } } -- radius, height, normal radius, normal height
+	for i = 0, ARC_STEPS do
+		local a = i / ARC_STEPS * math.pi / 2
+		table.insert(profile, { 1 - BEVEL + BEVEL * math.sin(a), 1 - BEVEL + BEVEL * math.cos(a), math.sin(a), math.cos(a) })
+	end
+	for i = 0, ARC_STEPS do
+		local a = math.pi / 2 + i / ARC_STEPS * math.pi / 2
+		table.insert(profile, { 1 - BEVEL + BEVEL * math.sin(a), -1 + BEVEL + BEVEL * math.cos(a), math.sin(a), math.cos(a) })
+	end
+	table.insert(profile, { 0, -1, 0, -1 })
+	local function at(p, c, sn)
+		return V(p[1] * c, p[2], p[1] * sn)
+	end
+	local function normal(p, c, sn)
+		return V(p[3] * c, p[4], p[3] * sn)
+	end
+	for k = 1, #profile - 1 do
+		local p0, p1 = profile[k], profile[k + 1]
+		for i = 0, CYL_SEGMENTS - 1 do
+			local a0, a1 = i / CYL_SEGMENTS * 2 * math.pi, (i + 1) / CYL_SEGMENTS * 2 * math.pi
+			local c0, s0, c1, s1 = math.cos(a0), math.sin(a0), math.cos(a1), math.sin(a1)
+			local face = { at(p0, c0, s0), at(p1, c0, s0), at(p1, c1, s1), at(p0, c1, s1) }
+			local ns = { normal(p0, c0, s0), normal(p1, c0, s0), normal(p1, c1, s1), normal(p0, c1, s1) }
+			if p0[1] == 0 then -- the top centre is one point: a triangle fan
+				table.remove(face, 4)
+				table.remove(ns, 4)
+			elseif p1[1] == 0 then
+				table.remove(face, 3)
+				table.remove(ns, 3)
+			end
+			table.insert(HEAD, face)
+			HEAD_N[#HEAD] = ns
+		end
+	end
+end
+
+local FACES = { block = BLOCK, wedge = WEDGE, corner = CORNER, cylinder = CYL_X, vcylinder = CYL_Y, zcylinder = CYL_Z, ellipsoid = SPHERE, cone = CONE, head = HEAD }
+local NORMALS = { cylinder = CYL_X_N, vcylinder = CYL_Y_N, zcylinder = CYL_Z_N, ellipsoid = SPHERE_N, cone = CONE_N, head = HEAD_N }
 -- A point strictly inside each shape; flat normals are flipped to point away from it. The
 -- wedge's slope passes through the box center, so the center can't be used.
 local INSIDE = { wedge = V(0, -0.5, 0.5), corner = V(0.5, -0.5, -0.5) }
@@ -166,7 +206,7 @@ local function shapeOf(part: BasePart)
 			elseif t == Enum.MeshType.Head then
 				local h = size * scale / 2
 				local r = math.min(h.X, h.Z)
-				return "vcylinder", V(r, h.Y, r), offset
+				return "head", V(r, h.Y, r), offset
 			elseif t == Enum.MeshType.FileMesh then
 				return "block", size / 2, offset
 			end
@@ -397,34 +437,56 @@ return function(w, root: Instance, opts)
 		w:put(R.BALL, c.X, c.Y, c.Z, radius, x0, x1, y0, y1)
 	end
 
-	-- Roblox stretches a mesh's bounds over the part's Size.
+	local function fileMeshOf(part: BasePart): SpecialMesh?
+		local m = part:FindFirstChildWhichIsA("DataModelMesh")
+		if m and m:IsA("SpecialMesh") and m.MeshType == Enum.MeshType.FileMesh and m.MeshId ~= "" then
+			return m
+		end
+		return nil
+	end
+
+	-- A MeshPart stretches its mesh's bounds over Size; a FileMesh draws at mesh size * Scale + Offset.
 	local meshCache = {}
 	local function meshOf(part: BasePart)
-		if not opts.meshGeometry or not part:IsA("MeshPart") then
+		if not opts.meshGeometry then
+			return nil
+		end
+		local special = if part:IsA("MeshPart") then nil else fileMeshOf(part)
+		if not special and not part:IsA("MeshPart") then
 			return nil
 		end
 		local hit = meshCache[part]
 		if hit ~= nil then
 			return hit or nil
 		end
-		local geo = opts.meshGeometry(part)
+		local geo = opts.meshGeometry(special or part)
 		if not geo or (geo.triangleCount or 0) == 0 then
 			meshCache[part] = false
 			return nil
 		end
-		local lo, hi = Vector3.one * math.huge, -Vector3.one * math.huge
-		for _, p in geo.positions do
-			local v = V(p[1], p[2], p[3])
-			lo, hi = lo:Min(v), hi:Max(v)
+		local scale, center
+		if special then
+			scale = special.Scale
+			if math.abs(scale.X) < 1e-6 or math.abs(scale.Y) < 1e-6 or math.abs(scale.Z) < 1e-6 then
+				meshCache[part] = false
+				return nil
+			end
+			center = -special.Offset / scale
+		else
+			local lo, hi = Vector3.one * math.huge, -Vector3.one * math.huge
+			for _, p in geo.positions do
+				local v = V(p[1], p[2], p[3])
+				lo, hi = lo:Min(v), hi:Max(v)
+			end
+			local extent = hi - lo
+			local size = part.Size
+			scale = V(
+				if extent.X > 1e-6 then size.X / extent.X else 1,
+				if extent.Y > 1e-6 then size.Y / extent.Y else 1,
+				if extent.Z > 1e-6 then size.Z / extent.Z else 1
+			)
+			center = (lo + hi) / 2
 		end
-		local extent = hi - lo
-		local size = part.Size
-		local scale = V(
-			if extent.X > 1e-6 then size.X / extent.X else 1,
-			if extent.Y > 1e-6 then size.Y / extent.Y else 1,
-			if extent.Z > 1e-6 then size.Z / extent.Z else 1
-		)
-		local center = (lo + hi) / 2
 		local tris = table.create(#geo.triangles)
 		for i, t in geo.triangles do
 			local pos, nrm, uv = table.create(3), table.create(3), table.create(3)
@@ -461,10 +523,75 @@ return function(w, root: Instance, opts)
 		end
 	end
 
+	-- Studio draws a Humanoid's R6 body parts with softly rounded edges.
+	local R6_LIMBS = { Torso = true, ["Left Arm"] = true, ["Right Arm"] = true, ["Left Leg"] = true, ["Right Leg"] = true }
+	local LIMB_BEVEL = 0.1
+	local function roundedOf(part: BasePart): number?
+		if not R6_LIMBS[part.Name] or part.ClassName ~= "Part" or part.Shape ~= Enum.PartType.Block then
+			return nil
+		end
+		if part:FindFirstChildWhichIsA("DataModelMesh") then
+			return nil
+		end
+		local parent = part.Parent
+		if not (parent and parent:FindFirstChildOfClass("Humanoid")) then
+			return nil
+		end
+		local half = part.Size / 2
+		return math.min(LIMB_BEVEL, half.X * 0.5, half.Y * 0.5, half.Z * 0.5)
+	end
+
+	local function roundedAxis(h, b)
+		local list = {}
+		for k = 0, 3 do
+			table.insert(list, -(h - b) - b * math.cos(k / 3 * math.pi / 2))
+		end
+		for k = 3, 0, -1 do
+			table.insert(list, (h - b) + b * math.cos(k / 3 * math.pi / 2))
+		end
+		return list
+	end
+	local function emitRoundedBox(cf: CFrame, half: Vector3, bevel: number)
+		local inner = half - Vector3.one * bevel
+		local function surface(p: Vector3)
+			local c = V(math.clamp(p.X, -inner.X, inner.X), math.clamp(p.Y, -inner.Y, inner.Y), math.clamp(p.Z, -inner.Z, inner.Z))
+			local d = p - c
+			local n = if d.Magnitude > 1e-9 then d.Unit else Vector3.zero
+			return c + n * bevel, n
+		end
+		for _, info in NORMAL_IDS do
+			local n, up = info[1], info[2]
+			local right = up:Cross(n)
+			local us = roundedAxis(math.abs(right:Dot(half)), bevel)
+			local vs = roundedAxis(math.abs(up:Dot(half)), bevel)
+			local base = n * math.abs(n:Dot(half))
+			for i = 1, #us - 1 do
+				for j = 1, #vs - 1 do
+					local corners = { { us[i], vs[j] }, { us[i + 1], vs[j] }, { us[i + 1], vs[j + 1] }, { us[i], vs[j + 1] } }
+					local toward = 0
+					for k, c in corners do
+						local p, sn = surface(base + right * c[1] + up * c[2])
+						posBuf[k] = cf * p
+						nrmBuf[k] = cf:VectorToWorldSpace(if sn.Magnitude > 0 then sn else n)
+						toward += nrmBuf[k]:Dot(posBuf[k])
+					end
+					if toward < 0 then
+						emitPolygon(4, posBuf, nrmBuf, nil)
+					end
+				end
+			end
+		end
+	end
+
 	local function emitPartGeometry(part: BasePart, cull, tile: number?, textured: boolean?)
 		local tris = meshOf(part)
 		if tris then
 			emitMesh(tris, camInv * part.CFrame, textured == true)
+			return
+		end
+		local bevel = roundedOf(part)
+		if bevel then
+			emitRoundedBox(camInv * part.CFrame, part.Size / 2, bevel)
 			return
 		end
 		local kind, half, offset = shapeOf(part)
@@ -488,9 +615,11 @@ return function(w, root: Instance, opts)
 		if meshOf(part) and opts.meshTexture then
 			local img = opts.meshTexture(part)
 			if img then
-				local m = MATERIALS[mat] or MATTE
+					local m = MATERIALS[mat] or MATTE
 				local id = w:texture(img.imageBuffer, img.Size.X, img.Size.Y)
-				material(1, 1, 1, alpha, R.SMOOTH + R.TEXTURED, 1, m[1], m[2], math.max(m[3], reflectMix(part.Reflectance)), m[4], id, true)
+				local special = fileMeshOf(part)
+				local tint = if special then special.VertexColor else Vector3.one
+				material(tint.X, tint.Y, tint.Z, alpha, R.SMOOTH + R.TEXTURED, 1, m[1], m[2], math.max(m[3], reflectMix(part.Reflectance)), m[4], id, true)
 				return nil, true
 			end
 		end
@@ -504,14 +633,15 @@ return function(w, root: Instance, opts)
 		local m = MATERIALS[mat] or MATTE
 		local kind = shapeOf(part)
 		local isMesh = meshOf(part) ~= nil
-		local flags = if NORMALS[kind] or kind == "ball" or isMesh then R.SMOOTH else 0
+		local rounded = roundedOf(part) ~= nil
+		local flags = if NORMALS[kind] or kind == "ball" or isMesh or rounded then R.SMOOTH else 0
 		if METALS[mat] then
 			flags += R.METAL
 		end
 		if mat == Enum.Material.Glass and alpha < 1 then
 			flags += R.GLASS
 		end
-		local tex = if opts.materials ~= false and kind ~= "ball" and not isMesh then Materials.texture(mat) else nil
+		local tex = if opts.materials ~= false and kind ~= "ball" and not isMesh and not rounded then Materials.texture(mat) else nil
 		if tex then
 			local id = w:texture(tex[1], tex[2], tex[2])
 			local g = Materials.GAIN
@@ -689,6 +819,61 @@ return function(w, root: Instance, opts)
 		}, cf:VectorToWorldSpace(n), width, height
 	end
 
+	-- On a curved SpecialMesh / CylinderMesh shape (a character's Head) Roblox wraps a decal over the
+	-- shape's surface, sized to the shape rather than the part.
+	local CURVED = { head = true, ellipsoid = true, ball = true, vcylinder = true, cylinder = true, zcylinder = true }
+	local function wrapDecal(part, decal, img)
+		if not part:FindFirstChildWhichIsA("DataModelMesh") then
+			return false
+		end
+		local kind, half, offset = shapeOf(part)
+		if not CURVED[kind] then
+			return false
+		end
+		local faces, normals = FACES[kind], NORMALS[kind]
+		if kind == "ball" then
+			faces, normals = SPHERE, SPHERE_N
+		end
+		local info = NORMAL_IDS[decal.Face]
+		if not info then
+			return true
+		end
+		local n, up = info[1], info[2]
+		local right = up:Cross(n)
+		local hr, hu = math.abs(right:Dot(half)), math.abs(up:Dot(half))
+		if hr < 1e-6 or hu < 1e-6 then
+			return true
+		end
+		local cf = camInv * part.CFrame * CFrame.new(offset)
+		local tint = decal.Color3
+		local tex = w:texture(img.imageBuffer, img.Size.X, img.Size.Y)
+		material(tint.R, tint.G, tint.B, 1 - decal.Transparency, R.TEXTURED + R.DECAL + R.SMOOTH, 1, 0, 1, 0, 0, tex, false)
+		for fi, face in faces do
+			local vn = normals and normals[fi]
+			local facing = Vector3.zero
+			for i, p in face do
+				facing += if vn then vn[i] else p
+			end
+			if facing.Magnitude < 1e-9 or facing.Unit:Dot(n) < 0.2 then
+				continue
+			end
+			local count = #face
+			local toward = 0
+			for i = 1, count do
+				local lp = face[i] * half
+				posBuf[i] = cf * (lp * 1.003) -- just outside the shape, so the decal wins the depth test
+				nrmBuf[i] = cf:VectorToWorldSpace(((if vn then vn[i] else face[i]) / half).Unit)
+				toward += nrmBuf[i]:Dot(posBuf[i])
+				-- the same corner layout as drawFaceImage's flat quad
+				uvBuf[i] = { 0.5 + lp:Dot(right) / (2 * hr), 0.5 - lp:Dot(up) / (2 * hu) }
+			end
+			if toward < 0 then
+				emitPolygon(count, posBuf, nrmBuf, uvBuf)
+			end
+		end
+		return true
+	end
+
 	local function drawFaceImage(part, face, img, tint, alpha, uvs, wrap, flags, emissive)
 		local quad, normal = faceQuad(part, face)
 		if not quad or normal:Dot(quad[1]) >= 0 then
@@ -706,6 +891,9 @@ return function(w, root: Instance, opts)
 		end
 		local img = opts.imageFor and opts.imageFor(decal)
 		if not img then
+			continue
+		end
+		if not decal:IsA("Texture") and wrapDecal(part, decal, img) then
 			continue
 		end
 		local uvs = { { 0, 1 }, { 1, 1 }, { 1, 0 }, { 0, 0 } }

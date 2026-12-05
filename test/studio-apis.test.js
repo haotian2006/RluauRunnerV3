@@ -22,6 +22,7 @@ const ALLOWED = {
     'return game:GetService("SerializationService"):SerializeInstancesAsync(roots)',
     'local roots = game:GetService("SerializationService"):DeserializeInstancesAsync(contents)',
   ],
+  "Docs.luau": ['print(io.import("https://pastebin.com/raw/0C343n0d").Source)'],
 };
 
 const ROBLOX = path.join(__dirname, "..", "roblox");

@@ -40,6 +40,7 @@ function createSseResponder(onClose, options = {}) {
     content: "",
     runtime: 0,
     serverNum: null,
+    studio: false,
     file: null,
     error: null,
     buttons: [],
@@ -174,6 +175,7 @@ function createSseResponder(onClose, options = {}) {
       isLast,
       runtime,
       serverNum,
+      studio,
     }) {
       let file = null;
       if (fileMap && changedFileName && fileMap.has(changedFileName)) {
@@ -190,6 +192,8 @@ function createSseResponder(onClose, options = {}) {
         content: responseContent,
         runtime,
         serverNum,
+        // Headless Studio worker rather than a live game server.
+        studio: studio === true,
         ...(file ? { file } : {}),
       });
       // Discord drops a response's buttons when the run ends; do the same.
@@ -210,6 +214,7 @@ function createSseResponder(onClose, options = {}) {
         isLast: !!isLast,
         runtime,
         serverNum,
+        studio: studio === true,
       });
 
       if (file) {

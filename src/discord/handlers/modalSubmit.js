@@ -6,6 +6,7 @@ const {
 const { byteCodeModalData } = require("../modals");
 const { logBot } = require("../../log");
 const { reply } = require("../reply");
+const { buildModuleRun } = require("../modules");
 const { sendCompileRequestToRoblox } = require("../tasks");
 
 async function handleByteCodeModal(interaction, nonce) {
@@ -61,10 +62,15 @@ async function handleCompileModal(interaction, nonce) {
   const headers = `\nOUTPUT_LOGS=${
     logOutput ? "true" : "false"
   }\nTIMESTAMP=${timestamps ? "true" : "false"}\nTIMEOUT=${runTime}\n`;
-  if (additionalCode.includes("{CODE}")) {
-    code = additionalCode.replace(/{CODE}/g, code);
-  } else {
-    code = code + "\n" + additionalCode;
+  const addExtraCode = (main) => additionalCode.includes("{CODE}")
+    ? additionalCode.replace(/{CODE}/g, () => main)
+    : main + "\n" + additionalCode;
+  try {
+    code = buildModuleRun(code, info.modules || [], addExtraCode);
+  } catch (error) {
+    delete byteCodeModalData[nonce];
+    await interaction.editReply({ content: error.message });
+    return;
   }
   code = headers + "\n" + code;
 

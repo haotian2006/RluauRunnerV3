@@ -8,7 +8,8 @@ function parseHotComments(source) {
     nosandbox: false,
   };
 
-  for (const rawLine of source.split(/\r?\n/)) {
+  // Luau ends a comment at \r too; LuauBot splits the same way.
+  for (const rawLine of source.split(/\r\n|\r|\n/)) {
     const line = rawLine.trim();
     if (line === "") continue;
     if (!line.startsWith("--")) break;

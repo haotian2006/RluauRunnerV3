@@ -119,8 +119,8 @@ function Image.new(size: Vector2)
 
 	local self = setmetatable({}, Image)
 
-	local width = max(1, min(math.floor(size.X), 1024))
-	local height = max(1, min(math.floor(size.Y), 1024))
+	local width = max(1, min(math.floor(size.X), 2048))
+	local height = max(1, min(math.floor(size.Y), 2048))
 	self.Size = Vector2.new(width, height)
 
 	self.imageBuffer = createImageBuffer(width, height)

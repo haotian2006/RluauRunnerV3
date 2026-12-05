@@ -7,6 +7,12 @@ const fs = require("fs");
 const { PassThrough } = require("stream");
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const os = require("os");
+const path = require("path");
+const { spawnSync } = require("child_process");
+
+process.env.COMPILE_SOURCE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "source-store-test-"));
+test.after(() => fs.rmSync(process.env.COMPILE_SOURCE_DIR, { recursive: true, force: true }));
 
 const { CALLBACK_URL } = require("../src/config");
 const { PLAYGROUND_URL } = require("../src/config");
@@ -21,7 +27,6 @@ const {
 } = require("../src/sourceStore");
 const { STORE_DIR } = require("../src/sourceStore");
 const { registerSourceRoutes } = require("../src/http/routes/source");
-const path = require("path");
 
 function idFromUrl(url) {
   return url.slice(url.lastIndexOf("/") + 1);
@@ -83,6 +88,48 @@ test("a stored source is reachable by its token and its id", async () => {
   assert.notEqual(fs.readFileSync(entry.filePath, "utf8"), "print('hi')");
   assert.equal(entry.rawBytes, "print('hi')".length);
   releaseToken("token-a");
+});
+
+function afterRestart(code) {
+  const child = spawnSync(process.execPath, ["-e", code], {
+    cwd: path.join(__dirname, ".."),
+    env: process.env,
+    encoding: "utf8",
+    timeout: 10000,
+  });
+  assert.equal(child.status, 0, child.error?.message || child.stderr || child.stdout);
+}
+
+test("a fresh process can read a saved link without restoring interaction tokens", () => {
+  const url = storeSource("token-restart", "print('restart')");
+  const id = idFromUrl(url);
+  afterRestart(`
+    const assert = require('node:assert/strict');
+    const store = require('./src/sourceStore');
+    assert.equal(store.getSourceUrl('token-restart'), null);
+    const entry = store.getSource(${JSON.stringify(id)});
+    assert.ok(entry);
+    assert.ok(store.storeStats().bytes <= 100);
+    store.readSource(entry).then(source => {
+      assert.equal(source.toString('utf8'), "print('restart')");
+    }).catch(err => { console.error(err); process.exitCode = 1; });
+  `);
+  releaseToken("token-restart");
+});
+
+test("restarting does not extend the expiry of a saved source", () => {
+  const url = storeSource("token-restart-expired", "print('expired')");
+  const id = idFromUrl(url);
+  const filePath = getSource(id).filePath;
+  const old = new Date(Date.now() - 1000 * 60 * 60 * 48);
+  fs.utimesSync(filePath, old, old);
+  afterRestart(`
+    const assert = require('node:assert/strict');
+    const store = require('./src/sourceStore');
+    assert.equal(store.getSource(${JSON.stringify(id)}), null);
+    assert.equal(store.wasExpired(${JSON.stringify(id)}), true);
+  `);
+  releaseToken("token-restart-expired");
 });
 
 test("storing again for the same token drops the earlier copy", () => {

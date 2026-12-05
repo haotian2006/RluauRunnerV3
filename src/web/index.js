@@ -4,7 +4,7 @@ const {
   codeHash,
   getActorBlock,
 } = require("../abuse");
-const { MAX_DATA_TO_SEND, TRUST_PROXY } = require("../config");
+const { LOG_WEB_RUNS, MAX_DATA_TO_SEND, TRUST_PROXY } = require("../config");
 const { encodeZstd } = require("../chunks");
 const { parseHotComments } = require("../local/hotComments");
 const { closeSession, getSession, openSession } = require("../core/sessions");
@@ -16,8 +16,9 @@ const {
 } = require("../local/dispatch");
 const { ROBLOX_KEY, limiterKey } = require("../origin");
 const { safeMessage } = require("../sanitize");
-const { log } = require("../log");
+const { log, tokenTag } = require("../log");
 const { record } = require("../metrics");
+const { storeSource } = require("../sourceStore");
 const { ExecuteTasks, Inputs, putInput, serverForToken } = require("../state");
 const { getByteCodeOptions } = require("../tools/bytecode");
 const { compileLuau, formatLuau, generateAST } = require("../tools/luau");
@@ -146,15 +147,16 @@ function bytecodeOptionsForRequest(code, overrides) {
   }
   if (overrides.output !== undefined) {
     const output = overrides.output;
-    if (!["vm", "constants", "remarks", "binary", "native-x64", "native-a64", "asm-x64", "asm-a64"].includes(output)) {
+    if (!["vm", "constants", "remarks", "binary", "native-x64", "native-a64", "asm-x64", "asm-a64", "ir-x64", "ir-a64"].includes(output)) {
       throw new InvalidBytecodeOptions("Invalid bytecode output format");
     }
     options.native = output.startsWith("native-");
     options.asm = output.startsWith("asm-");
+    options.ir = output.startsWith("ir-");
     options.binary = output === "binary";
     options.remarks = output === "remarks";
     options.constants = output === "constants";
-    if (options.native || options.asm) {
+    if (options.native || options.asm || options.ir) {
       options.architecture = output.endsWith("-a64") ? "a64" : "x64";
     }
   }
@@ -176,6 +178,15 @@ const TOOLS = {
     run: (code) => generateAST(code),
   },
 };
+
+// Links need STORE_COMPILE_SOURCE on as well.
+function logWebRun(anonIp, token, code) {
+  if (!LOG_WEB_RUNS) return;
+  const url = storeSource(token, code);
+  console.log(
+    `[Web Run] ${anonIp} ${tokenTag(token)} ${code.length} chars, code: ${url ?? "not stored"}`,
+  );
+}
 
 // All of Roblox shares one identity, or a game server looping /run would look
 // like endless fresh datacenter IPs.
@@ -309,6 +320,7 @@ function registerWebRoutes(app) {
     const taskId = generateUUID();
 
     log(anonIp, "web", "compile", describeSubmission(code));
+    logWebRun(anonIp, token, code);
 
     const task = {
       content: encoded,

@@ -174,7 +174,7 @@ test(
   async () => {
     const events = [];
     const result = await runLocal(
-      'local stdio = require("@lune/stdio")\nstdio.write("hello")\nstdio.ewrite("careful")\nprint(stdio.format({ 1, 2 }))\nprint(stdio.readLine(), stdio.readToEnd())\nprint(type(stdio.color), type(stdio.style), stdio.prompt)',
+      'local stdio = require("@lune/stdio")\nstdio.write("hello")\nstdio.ewrite("careful")\nprint(stdio.format({ 1, 2 }))\nprint(stdio.readLine(), stdio.readToEnd())\nprint(type(stdio.color), type(stdio.style), type(stdio.prompt))',
       {
         timeoutMs: 5_000,
         onInputReady(sendInput) {
@@ -193,8 +193,31 @@ test(
       { t: "warn", v: "careful" },
       { t: "out", v: "{\n  [1] = 1,\n  [2] = 2,\n}\n " },
       { t: "out", v: "first second " },
-      { t: "out", v: "function function nil " },
+      { t: "out", v: "function function function " },
     ]);
+  },
+);
+
+test(
+  "Lune stdio.prompt falls back to typed answers",
+  { skip: !fs.existsSync(PATH_TO_LUNE), timeout: 10_000 },
+  async () => {
+    const events = [];
+    const result = await runLocal(
+      'local stdio = require("@lune/stdio")\nprint(stdio.prompt("text", nil, "def"), stdio.prompt("confirm", nil, false), stdio.prompt("select", nil, { "a", "b" }))\nprint(table.concat(stdio.prompt("multiselect", nil, { "a", "b", "c" }), ","))',
+      {
+        timeoutMs: 5_000,
+        onInputReady(sendInput) {
+          for (const input of ["", "yes", "9", "2", "3, 1"]) sendInput(input);
+        },
+        onEvent(event) {
+          if (event.t === "out" && !/^Type |^1\. /.test(event.v)) events.push(event.v);
+        },
+      },
+    );
+
+    assert.equal(result.ok, true);
+    assert.deepEqual(events, ["def true 2 ", "1,3 "]);
   },
 );
 

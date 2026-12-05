@@ -19,6 +19,10 @@ function push(kind, name, at = Date.now()) {
 
 function record(kind, name) {
   push(kind, name);
+  // Late require: dailyActivity requires log, which requires this module.
+  const daily = kind === "run" ? (String(name).startsWith("discord") ? "discord" : "web")
+    : kind === "share" && name === "made" ? "shares" : null;
+  if (daily) require("./dailyActivity").countActivity(daily);
 }
 
 function recordError(name, message) {

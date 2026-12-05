@@ -71,7 +71,7 @@ async function createByteModal(data, code) {
   delete byteCodeModalData[nonce];
 }
 
-async function createCompileModal(data, code) {
+async function createCompileModal(data, code, modules = []) {
   const msgLink = `https://discord.com/channels/@me/${data.channelId}/${data.targetId}`;
   const nonce = generateUUID();
 
@@ -127,6 +127,7 @@ async function createCompileModal(data, code) {
   byteCodeModalData[nonce] = {
     data: data,
     content: code,
+    modules,
     msgLink: msgLink,
   };
 

@@ -30,6 +30,11 @@ test("parses repository, folder, file, raw and release URLs", () => {
   assert.equal(rel.mode, "model");
   assert.equal(rel.name, "build");
   assert.equal(rel.url, "https://github.com/o/r/releases/download/v1/build.rbxm");
+  const lib = parseGithubUrl("https://github.com/Roblox/libmp/releases/latest/download/LibMP.luau");
+  assert.equal(lib.mode, "release-script");
+  assert.equal(lib.file, "LibMP.luau");
+  assert.equal(lib.url, "https://github.com/Roblox/libmp/releases/latest/download/LibMP.luau");
+  assert.equal(parseGithubUrl("https://github.com/o/r/releases/download/v2/mod.lua").mode, "release-script");
 });
 
 test("rejects other hosts and malformed GitHub URLs", () => {

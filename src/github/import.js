@@ -1,6 +1,7 @@
 // Turns a GitHub URL into one .rbxm: a repository, a folder or file in it (built with
 // Rojo's sync rules by build.luau under Lune), or a release .rbxm/.rbxmx asset. Wally
-// packages go through wally.js and Roblox asset ids through roblox.js, same builder.
+// packages go through wally.js, Roblox asset ids through roblox.js, and gists and pastes
+// through paste.js, same builder.
 const path = require("path");
 const zlib = require("zlib");
 const { spawn } = require("child_process");
@@ -10,6 +11,7 @@ const { PATH_TO_LUNE } = require("../config");
 const { ImportError, SYNCED, MAX_FILE_BYTES, MAX_TOTAL_BYTES, MAX_FILES, FETCH_TIMEOUT_MS } = require("./common");
 const { parseWallyTarget, buildWally } = require("./wally");
 const { parseRobloxTarget, buildRoblox } = require("./roblox");
+const { parseGistTarget, parsePastebinTarget, buildGist, buildPastebin } = require("./paste");
 
 const BUILD_SCRIPT = path.join(__dirname, "build.luau");
 const BUILD_TIMEOUT_MS = 20 * 1000;
@@ -60,7 +62,7 @@ function parseGithubUrl(raw) {
     return { mode: "path", owner, repo, candidates: refCandidates(rest).filter((c) => c.path) };
   }
   if (host !== "github.com" && host !== "www.github.com") {
-    throw new ImportError("only github.com, Wally and Roblox asset URLs are supported", 400);
+    throw new ImportError("only GitHub, gist, Pastebin, Wally and Roblox asset URLs are supported", 400);
   }
   const [owner, repoRaw, kind, ...rest] = segs;
   const repo = (repoRaw ?? "").replace(/\.git$/i, "");
@@ -77,8 +79,8 @@ function parseGithubUrl(raw) {
   if (kind === "releases") {
     const download = rest[0] === "download" ? 1 : rest[0] === "latest" && rest[1] === "download" ? 2 : 0;
     const file = rest.at(-1) ?? "";
+    const tail = rest.map(encodeURIComponent).join("/");
     if (download && rest.length > download && /\.rbxmx?$/i.test(file)) {
-      const tail = rest.map(encodeURIComponent).join("/");
       return {
         mode: "model",
         owner,
@@ -87,7 +89,10 @@ function parseGithubUrl(raw) {
         name: file.replace(/\.rbxmx?$/i, ""),
       };
     }
-    throw new ImportError("release URLs must point at a .rbxm or .rbxmx asset", 400);
+    if (download && rest.length > download && /^[A-Za-z0-9_.-]+\.luau?$/i.test(file)) {
+      return { mode: "release-script", owner, repo, url: `https://github.com/${owner}/${repo}/releases/${tail}`, file };
+    }
+    throw new ImportError("release URLs must point at a .rbxm, .rbxmx, .luau or .lua asset", 400);
   }
   throw new ImportError(`unsupported GitHub URL (/${kind}/)`, 400);
 }
@@ -303,18 +308,27 @@ async function fetchArchive(owner, repo, ref) {
   return readArchive(limitedBody(res, MAX_ARCHIVE_BYTES));
 }
 
+async function downloadReleaseAsset(url, max) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  if (res.status === 404) throw new ImportError("release asset not found", 404);
+  if (!res.ok) throw new ImportError(`GitHub returned ${res.status}`, 502);
+  const host = new URL(res.url).hostname;
+  if (host !== "github.com" && !host.endsWith(".githubusercontent.com")) {
+    throw new ImportError("release asset redirected off GitHub", 502);
+  }
+  const chunks = [];
+  for await (const c of limitedBody(res, max)) chunks.push(c);
+  return Buffer.concat(chunks);
+}
+
 async function build(target) {
   if (target.mode === "model") {
-    const res = await fetch(target.url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-    if (res.status === 404) throw new ImportError("release asset not found", 404);
-    if (!res.ok) throw new ImportError(`GitHub returned ${res.status}`, 502);
-    const host = new URL(res.url).hostname;
-    if (host !== "github.com" && !host.endsWith(".githubusercontent.com")) {
-      throw new ImportError("release asset redirected off GitHub", 502);
-    }
-    const chunks = [];
-    for await (const c of limitedBody(res, MAX_MODEL_BYTES)) chunks.push(c);
-    return runBuild({ mode: "model", name: target.name }, new Map([["model", Buffer.concat(chunks)]]));
+    const model = await downloadReleaseAsset(target.url, MAX_MODEL_BYTES);
+    return runBuild({ mode: "model", name: target.name }, new Map([["model", model]]));
+  }
+  if (target.mode === "release-script") {
+    const source = await downloadReleaseAsset(target.url, MAX_FILE_BYTES);
+    return runBuild({ mode: "path", path: target.file, name: target.file }, new Map([[target.file, source]]));
   }
   for (const { ref, path: p } of target.candidates) {
     const files = await fetchArchive(target.owner, target.repo, ref);
@@ -364,12 +378,20 @@ async function withSlot(fn) {
 const inflight = new Map();
 
 function parseTarget(rawUrl) {
-  return parseWallyTarget(rawUrl) ?? parseRobloxTarget(rawUrl) ?? parseGithubUrl(rawUrl);
+  return (
+    parseWallyTarget(rawUrl) ??
+    parseRobloxTarget(rawUrl) ??
+    parseGistTarget(rawUrl) ??
+    parsePastebinTarget(rawUrl) ??
+    parseGithubUrl(rawUrl)
+  );
 }
 
 function buildTarget(target) {
   if (target.mode === "wally") return buildWally(target, runBuild);
   if (target.mode === "roblox") return buildRoblox(target, runBuild);
+  if (target.mode === "gist") return buildGist(target, { readArchive, limitedBody, runBuild });
+  if (target.mode === "pastebin") return buildPastebin(target, { runBuild });
   return build(target);
 }
 

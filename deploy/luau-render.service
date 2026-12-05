@@ -1,0 +1,50 @@
+# Installed by deploy/install-render-service.sh.
+[Unit]
+Description=Luwa render service
+Requires=luau-render.socket
+After=luau-render.socket
+
+[Service]
+ExecStart=/usr/bin/node /opt/luau-render/src/renderService.js
+WorkingDirectory=/opt/luau-render
+Environment=NODE_ENV=production
+Restart=always
+RestartSec=1
+
+DynamicUser=yes
+UMask=0077
+
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+InaccessiblePaths=/srv /var/lib/luau-bot /opt/headless /var/backups /root
+# "-" skips paths that don't exist.
+InaccessiblePaths=-/run/luau-bot -/run/snapd.socket -/run/snapd-snap.socket -/run/dbus -/etc/unified-monitoring-agenttmp
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+NoNewPrivileges=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# V8's JIT needs writable and executable memory, so MemoryDenyWriteExecute stays off.
+
+MemoryMax=1200M
+MemorySwapMax=0
+CPUQuota=150%
+Nice=10
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

@@ -1,4 +1,5 @@
 const { safeMessage } = require("../sanitize");
+const { splitSources } = require("./modules");
 const {
   MAX_DOWNLOAD_BYTES,
   fetchBinaryFile,
@@ -70,37 +71,59 @@ async function getInputsFromContext(interaction) {
  * @returns {Promise<string>}
  */
 async function getCodeFromContextMenu(interaction) {
-  let content = interaction.targetMessage.content;
-  const attachment = interaction.targetMessage.attachments.first();
+  const { code, modules } = await getRunSourcesFromContextMenu(interaction);
+  return code || modules[0]?.code || "";
+}
+
+const IGNORED_SECTION = /--\[==\[IGNORE START\]==\][\s\S]*?--\[==\[IGNORE END\]==\]/g;
+const MODULE_FILE = /\.luau?$/i;
+
+/**
+ * Attachments after the first are modules named after the file.
+ *
+ * @param {import('discord.js').MessageContextMenuCommandInteraction} interaction
+ * @returns {Promise<{ code: string, modules: { name: string, code: string }[] }>}
+ */
+async function getRunSourcesFromContextMenu(interaction) {
+  const content = interaction.targetMessage.content;
+  const attachments = interaction.targetMessage.attachments;
+  const list = typeof attachments.values === "function"
+    ? [...attachments.values()]
+    : [attachments.first()].filter(Boolean);
 
   const regex = /```\w*\s*([\s\S]*?)\s*```/g;
-  const codeBlocks = [...content.matchAll(regex)].map((m) => m[1].trim());
-  if (attachment && attachment.url) {
-    const data = await checkAndGetAttachmentText(attachment);
-
-    if (data) {
-      content = data;
-      codeBlocks.unshift(content);
+  const sources = [...content.matchAll(regex)].map((m) => ({ code: m[1].trim() }));
+  let readFirst = false;
+  const extra = [];
+  for (const attachment of list) {
+    if (!attachment?.url) continue;
+    if (readFirst) {
+      if (!MODULE_FILE.test(attachment.name)) continue;
+      const data = await checkAndGetAttachmentText(attachment);
+      if (data) extra.push({ code: data, fileName: attachment.name });
+      continue;
     }
+    readFirst = true;
+    const data = await checkAndGetAttachmentText(attachment);
+    if (data) sources.unshift({ code: data });
   }
+  sources.push(...extra);
 
-  if (codeBlocks.length === 0) {
-    return content;
-  }
-  let code = codeBlocks[0];
-  for (let i = 1; i < codeBlocks.length; i++) {
-    const additionalCode = codeBlocks[i];
+  if (sources.length === 0) return { code: content, modules: [] };
+  const { main, modules } = splitSources(sources);
+  let code = main[0] ?? "";
+  for (let i = 1; i < main.length; i++) {
+    const additionalCode = main[i];
     if (additionalCode.includes("{CODE}")) {
       code = additionalCode.replace(/{CODE}/g, code);
     } else {
       code = code + "\n" + additionalCode;
     }
   }
-  code = code.replace(
-    /--\[==\[IGNORE START\]==\][\s\S]*?--\[==\[IGNORE END\]==\]/g,
-    "",
-  );
-  return code;
+  return {
+    code: code.replace(IGNORED_SECTION, ""),
+    modules: modules.map((mod) => ({ name: mod.name, code: mod.code.replace(IGNORED_SECTION, "") })),
+  };
 }
 
 /**
@@ -127,5 +150,6 @@ async function getTagSourceFromContextMenu(interaction) {
 module.exports = {
   getInputsFromContext,
   getCodeFromContextMenu,
+  getRunSourcesFromContextMenu,
   getTagSourceFromContextMenu,
 };

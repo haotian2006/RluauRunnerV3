@@ -509,6 +509,7 @@ function R.run(cmds: buffer, count: number, width: number, height: number, color
 		local layer = target
 		target = table.remove(layers) :: buffer
 		for i = 0, W * H - 1 do
+			if yield and i % 4096 == 0 then yield() end
 			local s = readu32(layer, i * 4)
 			local a = rshift(s, 24) / 255
 			if a > 0 then
@@ -710,6 +711,7 @@ function R.run(cmds: buffer, count: number, width: number, height: number, color
 		local opaque = alpha >= 1
 
 		for y = minY, maxY do
+			if yield and y % 16 == 0 then yield() end
 			local w0, w1, w2 = r0, r1, r2
 			local idx = y * W + minX
 			for x = minX, maxX do
@@ -772,6 +774,7 @@ function R.run(cmds: buffer, count: number, width: number, height: number, color
 		local minX, maxX, minY, maxY = rd(), rd(), rd(), rd()
 		local cc = bx * bx + by * by + bz * bz - radius * radius
 		for y = minY, maxY do
+			if yield and y % 16 == 0 then yield() end
 			local dyN = -(y + 0.5 - cy3) / f3
 			for x = minX, maxX do
 				local dxN = (x + 0.5 - cx3) / f3
@@ -809,6 +812,7 @@ function R.run(cmds: buffer, count: number, width: number, height: number, color
 		local sdx, sdy, sdz, sr, sg, sb, sunCos = rd(), rd(), rd(), rd(), rd(), rd(), rd()
 		local offset, groundScale = rd(), rd()
 		for y = 0, H - 1 do
+			if yield and y % 16 == 0 then yield() end
 			local ny = (scy - (y + 0.5)) / f
 			for x = 0, W - 1 do
 				local nx = (x + 0.5 - scx) / f
@@ -858,6 +862,7 @@ function R.run(cmds: buffer, count: number, width: number, height: number, color
 		local r1 = ((x0 - x2) * (sy - y2) - (y0 - y2) * (sx - x2)) * inv
 		local r2 = ((x1 - x0) * (sy - y0) - (y1 - y0) * (sx - x0)) * inv
 		for y = minY, maxY do
+			if yield and y % 16 == 0 then yield() end
 			local w0, w1, w2 = r0, r1, r2
 			local idx = (y * S + minX) * 4
 			for _ = minX, maxX do
@@ -883,6 +888,7 @@ function R.run(cmds: buffer, count: number, width: number, height: number, color
 		local minX, maxX = max(0, floor(bx - r)), min(S - 1, ceil(bx + r))
 		local minY, maxY = max(0, floor(by - r)), min(S - 1, ceil(by + r))
 		for y = minY, maxY do
+			if yield and y % 16 == 0 then yield() end
 			local dy = y + 0.5 - by
 			for x = minX, maxX do
 				local dx = x + 0.5 - bx
@@ -909,6 +915,7 @@ function R.run(cmds: buffer, count: number, width: number, height: number, color
 		local x0, y0 = max(0, maskX0 - OUTLINE_RADIUS), max(0, maskY0 - OUTLINE_RADIUS)
 		local x1, y1 = min(W - 1, maskX1 + OUTLINE_RADIUS), min(H - 1, maskY1 + OUTLINE_RADIUS)
 		for y = y0, y1 do
+			if yield and y % 16 == 0 then yield() end
 			for x = x0, x1 do
 				local idx = y * W + x
 				if readu8(m, idx) ~= 0 then
@@ -970,6 +977,7 @@ function R.run(cmds: buffer, count: number, width: number, height: number, color
 		elseif op == R.FILL then
 			local packed = pack(rd(), rd(), rd(), rd())
 			for i = 0, W * H - 1 do
+				if yield and i % 4096 == 0 then yield() end
 				writeu32(target, i * 4, packed)
 			end
 		elseif op == R.SKY then
@@ -994,6 +1002,7 @@ function R.run(cmds: buffer, count: number, width: number, height: number, color
 			shadowBuild = buffer.create(shadowSize * shadowSize * 4)
 			-- empty texels are "nothing above": the lowest possible height
 			for i = 0, shadowSize * shadowSize - 1 do
+				if yield and i % 4096 == 0 then yield() end
 				writef32(shadowBuild, i * 4, -math.huge)
 			end
 		elseif op == R.SHADOW_TRI then
@@ -1021,9 +1030,10 @@ function R.run(cmds: buffer, count: number, width: number, height: number, color
 	return color
 end
 
-function R.upsample(src: buffer, width: number, height: number, scale: number, dst: buffer)
+function R.upsample(src: buffer, width: number, height: number, scale: number, dst: buffer, yield)
 	local dw = width * scale
 	for y = 0, height * scale - 1 do
+		if yield and y % 16 == 0 then yield() end
 		local sy = y // scale
 		for x = 0, dw - 1 do
 			writeu32(dst, (y * dw + x) * 4, readu32(src, (sy * width + x // scale) * 4))

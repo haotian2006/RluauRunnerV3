@@ -9,10 +9,49 @@ return function(shallow, kindOf)
 		end
 		return nil
 	end
+	local function describe(value)
+		local info = shallow(value)
+		info.type = kindOf(value)
+		info.estimateNote = nil
+		if info.userdata then
+			info.userdata.payloadOffset = nil
+			if (info.type == "Vector2" and info.userdata.payloadSize == 8)
+				or (info.type == "CFrame" and info.userdata.payloadSize == 48) then
+				info.estimatePartial = false
+			end
+		end
+		return info
+	end
+	local function plural(n, word)
+		return n .. " " .. word .. (if n == 1 then "" else "s")
+	end
+	local function summarize(value, result, instanceCount)
+		local kind = type(value)
+		if kind == "nil" or kind == "boolean" or kind == "number" or kind == "vector" then
+			return `{result.type} fits in its 16 byte slot, so it takes no extra memory.`
+		end
+		local total = result.estimatedTotalBytes
+		if result.type == "Instance" and result.instance then
+			local name = result.instance.className
+			local subject = if instanceCount > 1 then `{name} and its {plural(instanceCount - 1, "descendant")}` else name
+			return `{subject}: at least {total} bytes. Each Instance counts only its Luau handle and base Instance data ({result.shallowBytes} bytes); {name} properties and engine memory are not known.`
+		end
+		local text = `{result.type}: {result.shallowBytes} bytes`
+		if result.allocatedBytes and result.allocatedBytes ~= result.shallowBytes then
+			text ..= ` ({result.allocatedBytes} after the allocator rounds it up)`
+		end
+		if total ~= result.shallowBytes then text ..= `, {total} bytes with everything it holds` end
+		if result.truncated then
+			text ..= `. Counting stopped early, so the real total is higher`
+		elseif result.estimatePartial then
+			text ..= `. Some memory it owns can't be measured, so this is a minimum`
+		end
+		return text .. ". Each place that stores it also uses a 16 byte slot."
+	end
 	local function inspect(value)
-		local result = shallow(value)
-		result.type = kindOf(value)
-		local total, count, work = 0, 0, 0
+		local result = describe(value)
+		local total, work = 0, 0
+		local instanceCount = 0
 		local partial, truncated = result.estimatePartial, false
 		local scannedSlots = 0
 		local seen, queue = {}, {}
@@ -41,11 +80,11 @@ return function(shallow, kindOf)
 			local current = queue[head]
 			queue[head] = nil
 			head += 1
-			local info = if head == 2 then result else shallow(current)
+			local info = if head == 2 then result else describe(current)
 			total += info.shallowBytes
-			count += 1
 			partial = partial or info.estimatePartial
 			local kind = kindOf(current)
+			if kind == "Instance" then instanceCount += 1 end
 			if not truncated and kind == "Instance" then
 				-- Sandbox proxies filter these children before they reach the inspector.
 				for _, child in current:GetChildren() do
@@ -68,11 +107,9 @@ return function(shallow, kindOf)
 			end
 		end
 		result.estimatedTotalBytes = total
-		result.visitedObjects = count
-		result.scannedTableSlots = scannedSlots
 		result.truncated = truncated
 		result.estimatePartial = partial or truncated
-		result.estimateScope = "table keys/values and visible Instance descendants; excludes metatables, prototypes, function captures, class member graphs, allocator overhead and unknown engine allocations"
+		result.summary = summarize(value, result, instanceCount)
 		if type(value) == "table" then
 			local entries, n = {}, 0
 			local capacity = slots(result)
@@ -81,8 +118,7 @@ return function(shallow, kindOf)
 			else
 				for key, item in next, value do
 					if n == 64 then result.entriesTruncated = true; break end
-					local k, v = shallow(key), shallow(item)
-					k.type, v.type = kindOf(key), kindOf(item)
+					local k, v = describe(key), describe(item)
 					n += 1
 					entries[n] = { key = k, value = v }
 				end

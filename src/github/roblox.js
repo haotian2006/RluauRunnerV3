@@ -40,30 +40,39 @@ function parseRobloxTarget(raw) {
   return target;
 }
 
-async function readLimited(res) {
+// Anything else is refused so a bad location can't make the bot fetch another site.
+const DOWNLOAD_HOST_SUFFIXES = [".rbxcdn.com"];
+const DOWNLOAD_HOSTS = new Set(["contentdelivery.roblox.com"]);
+const onDownloadHost = (url) =>
+  url.protocol === "https:" &&
+  (DOWNLOAD_HOSTS.has(url.hostname) || DOWNLOAD_HOST_SUFFIXES.some((suffix) => url.hostname.endsWith(suffix)));
+
+async function readLimited(res, maxBytes) {
   const declared = Number(res.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > MAX_MODEL_BYTES) {
-    throw new ImportError("asset is larger than 20MB", 413);
+  const limitMb = Math.round(maxBytes / 1024 / 1024);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new ImportError(`asset is larger than ${limitMb}MB`, 413);
   }
   const chunks = [];
   let seen = 0;
   for await (const c of res.body) {
     seen += c.length;
-    if (seen > MAX_MODEL_BYTES) throw new ImportError("asset is larger than 20MB", 413);
+    if (seen > maxBytes) throw new ImportError(`asset is larger than ${limitMb}MB`, 413);
     chunks.push(c);
   }
   return Buffer.concat(chunks);
 }
 
-async function buildRoblox(target, runBuild) {
+async function downloadAsset(id, maxBytes = MAX_MODEL_BYTES) {
   if (!ROBLOX_ASSET_API_KEY) throw new ImportError("Roblox asset imports aren't set up on this bot", 503);
-  const res = await fetch(`${API}/${target.id}`, {
+  if (!ID.test(String(id))) throw new ImportError("expected a numeric asset id", 400);
+  const res = await fetch(`${API}/${id}`, {
     headers: { "x-api-key": ROBLOX_ASSET_API_KEY },
     redirect: "error", // a redirect would carry the key to another host
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   if (res.status === 404 || res.status === 403) {
-    throw new ImportError(`asset ${target.id} not found (or it isn't public)`, 404);
+    throw new ImportError(`asset ${id} not found (or it isn't public)`, 404);
   }
   if (res.status === 429) throw new ImportError("Roblox is rate limiting asset downloads, try again shortly", 503);
   if (!res.ok) throw new ImportError(`Roblox returned ${res.status}`, 502);
@@ -74,8 +83,8 @@ async function buildRoblox(target, runBuild) {
   } catch {
     throw new ImportError("Roblox returned no download link", 502);
   }
-  if (cdn.protocol !== "https:" || !cdn.hostname.endsWith(".rbxcdn.com")) {
-    throw new ImportError("asset download pointed off Roblox's CDN", 502);
+  if (!onDownloadHost(cdn)) {
+    throw new ImportError(`asset download pointed off Roblox's CDN (${cdn.hostname})`, 502);
   }
   const file = await fetch(cdn, {
     headers: { "Accept-Encoding": "gzip" },
@@ -83,18 +92,23 @@ async function buildRoblox(target, runBuild) {
   });
   if (!file.ok) throw new ImportError(`Roblox CDN returned ${file.status}`, 502);
   const landed = new URL(file.url || cdn); // where redirects ended up
-  if (landed.protocol !== "https:" || !landed.hostname.endsWith(".rbxcdn.com")) {
-    throw new ImportError("asset download pointed off Roblox's CDN", 502);
+  if (!onDownloadHost(landed)) {
+    throw new ImportError(`asset download pointed off Roblox's CDN (${landed.hostname})`, 502);
   }
-  let bytes = await readLimited(file);
+  let bytes = await readLimited(file, maxBytes);
   // The CDN can hand back gzip that fetch didn't decode.
   if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
     try {
-      bytes = zlib.gunzipSync(bytes, { maxOutputLength: MAX_MODEL_BYTES });
+      bytes = zlib.gunzipSync(bytes, { maxOutputLength: maxBytes });
     } catch {
-      throw new ImportError("asset download was corrupt or larger than 20MB", 502);
+      throw new ImportError(`asset download was corrupt or larger than ${Math.round(maxBytes / 1024 / 1024)}MB`, 502);
     }
   }
+  return bytes;
+}
+
+async function buildRoblox(target, runBuild) {
+  const bytes = await downloadAsset(target.id);
   // Binary (<roblox!) or XML (<roblox ...>) model; images, audio and meshes aren't.
   if (!/^<roblox[!\s>]/.test(bytes.toString("latin1", 0, 8))) {
     throw new ImportError(`asset ${target.id} isn't a model`, 422);
@@ -102,4 +116,4 @@ async function buildRoblox(target, runBuild) {
   return runBuild({ mode: "model", name: `Asset${target.id}` }, new Map([["model", bytes]]));
 }
 
-module.exports = { parseRobloxTarget, buildRoblox };
+module.exports = { parseRobloxTarget, buildRoblox, downloadAsset };

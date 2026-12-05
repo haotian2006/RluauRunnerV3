@@ -224,7 +224,7 @@ return function(thread, env, hooks)
 		end
 	end
 	env.PacketSizeCounter = if packetProfiler then require(packetProfiler:Clone()) else nil
-	env.Image = if image then require(image:Clone())(env.println,env.io,hooks and hooks.fetchAsset,sandboxBridge) else nil
+	env.Image = if image then require(image:Clone())(env.println,env.io,hooks and hooks.fetchAsset,sandboxBridge,hooks and hooks.fetchMesh,hooks and hooks.fetchRender) else nil
 	if hooks and env.Image then
 		hooks.editableImages = env.Image._editable
 	end
@@ -295,7 +295,7 @@ return function(thread, env, hooks)
 				url = string.format("%d", url)
 			end
 			if type(url) ~= "string" then
-				error("import: arg 1 must be a GitHub or Wally URL, or a Roblox asset id", 2)
+				error("import: arg 1 must be a GitHub, gist, Pastebin or Wally URL, or a Roblox asset id", 2)
 			end
 			if not (hooks and hooks.fetchRepo) then
 				error("import: imports aren't available here", 2)
@@ -376,6 +376,9 @@ return function(thread, env, hooks)
 			sandboxBridge.kindOf = Sandbox.typeof
 			sandboxBridge.resolve = function(v)
 				return ctx:renderTarget(v)
+			end
+			sandboxBridge.gameView = function(v)
+				return ctx:renderGameView(v)
 			end
 			sandboxBridge.lighting = function()
 				return ctx:renderLighting()
