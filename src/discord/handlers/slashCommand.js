@@ -19,6 +19,13 @@ const { getResources, resourceDisplayName } = require("../resources");
 const { sendCompileRequestToRoblox } = require("../tasks");
 const { cleanupScriptButtons } = require("../scriptButtons");
 const { buildTagMessage } = require("../tagRender");
+const { createSnippetModal } = require("../modals");
+const { record } = require("../../metrics");
+const {
+  applySnippet,
+  deleteSnippet,
+  getSnippet,
+} = require("../../snippetStore");
 
 const INPUT_TTL_MS = 1000 * 30;
 const HIDDEN_INPUT_DELETE_MS = 3000;
@@ -203,6 +210,78 @@ async function handleTagCommand(interaction) {
   }
 }
 
+const PRIVATE_SNIPPET_ACTIONS = new Set(["delete"]);
+const MAX_INLINE_SNIPPET = 1900;
+const NO_MENTIONS = { parse: [] };
+
+async function handleSnippetCommand(interaction) {
+  const name = interaction.options.getString("name", true);
+  const action = interaction.options.getString("action") || "run";
+  const ephemeral = interaction.options.getBoolean("ephemeral")
+    ?? PRIVATE_SNIPPET_ACTIONS.has(action);
+  const snippet = getSnippet(interaction.user.id, name);
+  if (!snippet) {
+    return interaction.reply({
+      content: `You have no snippet named \`${name}\`. Save one by right-clicking a message > Apps > saveSnippet.`,
+      ephemeral: true,
+      allowedMentions: NO_MENTIONS,
+    });
+  }
+  record("snippet", action);
+  log(
+    interaction.user.id,
+    interaction.user.username,
+    interaction.commandName,
+    `${action} ${snippet.name}`,
+  );
+
+  if (action === "edit") {
+    return createSnippetModal(interaction, {
+      name: snippet.name,
+      code: snippet.code,
+      previousName: snippet.name,
+    });
+  }
+
+  if (action === "delete") {
+    deleteSnippet(interaction.user.id, snippet.name);
+    return interaction.reply({ content: `Deleted snippet \`${snippet.name}\`.`, ephemeral });
+  }
+
+  if (action === "show") {
+    if (snippet.code.length <= MAX_INLINE_SNIPPET) {
+      return interaction.reply({
+        content: `**${snippet.name}**
+\`\`\`lua
+${snippet.code}
+\`\`\``,
+        ephemeral,
+        allowedMentions: NO_MENTIONS,
+      });
+    }
+    return interaction.reply({
+      content: `**${snippet.name}**`,
+      files: [{ name: `${snippet.name}.luau`, attachment: Buffer.from(snippet.code, "utf-8") }],
+      ephemeral,
+      allowedMentions: NO_MENTIONS,
+    });
+  }
+
+  await interaction.deferReply({ ephemeral });
+  sendCompileRequestToRoblox(
+    applySnippet(snippet.code, interaction.options.getString("code") || ""),
+    interaction.id,
+    interaction.token,
+    interaction.channelId,
+    interaction.targetId,
+    interaction,
+    null,
+    true,
+  ).catch((error) =>
+    logBot("Compile Dispatch Failed", error.message),
+  );
+}
+
 async function handleSlashCommand(interaction) {
   if (interaction.commandName === "ping") {
     return handlePing(interaction);
@@ -220,6 +299,8 @@ async function handleSlashCommand(interaction) {
     return handleCompileCommand(interaction);
   } else if (interaction.commandName === "tag") {
     return handleTagCommand(interaction);
+  } else if (interaction.commandName === "snippet") {
+    return handleSnippetCommand(interaction);
   }
 }
 

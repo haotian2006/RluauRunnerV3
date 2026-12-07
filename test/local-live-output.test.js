@@ -168,8 +168,12 @@ test(
     const run = tryRunLocally("--!lune\nprint(io.read())", token, {
       actorKey: `discord:${userId}:lune`,
     });
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    assert.equal(deliverLocalInput(userId, "from discord"), 1);
+    let delivered = 0;
+    for (let i = 0; i < 100 && !delivered; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      delivered = deliverLocalInput(userId, "from discord");
+    }
+    assert.equal(delivered, 1);
     await run;
 
     assert.match(deliveries.at(-1).responseContent, /from discord/);

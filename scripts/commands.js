@@ -97,7 +97,53 @@ const commands = [
     ],
   },
   {
+    name: "snippet",
+    description: "Runs, shows, edits or deletes one of your saved snippets",
+    integration_types: [0, 1],
+    contexts: [0, 1, 2],
+    type: 1,
+    options: [
+      {
+        name: "name",
+        description: "Snippet name",
+        type: 3,
+        required: true,
+        autocomplete: true,
+      },
+      {
+        name: "action",
+        description: "What to do (default: run)",
+        type: 3,
+        required: false,
+        choices: [
+          { name: "run", value: "run" },
+          { name: "show", value: "show" },
+          { name: "edit", value: "edit" },
+          { name: "delete", value: "delete" },
+        ],
+      },
+      {
+        name: "ephemeral",
+        description: "Only you see the reply (default: on for delete)",
+        type: 5,
+        required: false,
+      },
+      {
+        name: "code",
+        description: "Fills {CODE} when the action is run",
+        type: 3,
+        required: false,
+      },
+    ],
+  },
+  {
     name: "compile",
+    integration_types: [0, 1],
+    contexts: [0, 1, 2],
+    type: 3,
+  },
+  {
+    name: "saveSnippet",
     integration_types: [0, 1],
     contexts: [0, 1, 2],
     type: 3,
@@ -204,7 +250,9 @@ async function deregisterCommand(name) {
 }
 
 async function registerCommands() {
-  for (const command of commands) {
+  // `node scripts/commands.js snippet tag` registers only those.
+  const only = process.argv.slice(2);
+  for (const command of commands.filter((c) => !only.length || only.includes(c.name))) {
     const data = JSON.stringify(command);
 
     const options = {

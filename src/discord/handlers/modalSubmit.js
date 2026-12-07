@@ -5,76 +5,108 @@ const {
 } = require("../../tools/bytecode");
 const { byteCodeModalData } = require("../modals");
 const { logBot } = require("../../log");
+const { record } = require("../../metrics");
 const { reply } = require("../reply");
 const { buildModuleRun } = require("../modules");
 const { sendCompileRequestToRoblox } = require("../tasks");
+const {
+  applySnippet,
+  getSnippet,
+  saveSnippet,
+} = require("../../snippetStore");
+
+const EXPIRED = "This form expired. Run the command again.";
+
+function radioValue(interaction, customId, fallback) {
+  return interaction.fields.getRadioGroup(customId) ?? fallback;
+}
+
+function selected(interaction, customId) {
+  if (!interaction.fields.fields.has(customId)) return undefined;
+  return (interaction.fields.getStringSelectValues(customId) ?? [])[0];
+}
+
+function checked(interaction, customId) {
+  return new Set(interaction.fields.getCheckboxGroup(customId) ?? []);
+}
 
 async function handleByteCodeModal(interaction, nonce) {
   const info = byteCodeModalData[nonce];
-  if (!info) return;
+  if (!info) {
+    await interaction.reply({ content: EXPIRED, ephemeral: true });
+    return;
+  }
+  delete byteCodeModalData[nonce];
 
+  const [mode, architecture] = (selected(interaction, "output") || "bytecode").split(":");
+  const flags = checked(interaction, "flags");
   const options = getByteCodeOptions();
-  options.architecture =
-    interaction.fields.getTextInputValue("architecture") || "";
-  options.remarks = interaction.fields.getTextInputValue("remarks") === "1";
-  options.optimizeLevel =
-    parseInt(interaction.fields.getTextInputValue("optimize_level"), 10) || 0;
-  options.debugLevel =
-    parseInt(interaction.fields.getTextInputValue("debug_level"), 10) || 0;
+  options.architecture = /^(x64|a64|a64_nf|x64_ms)$/.test(architecture) ? architecture : "x64";
+  options.native = mode === "native";
+  options.asm = mode === "asm";
+  options.ir = mode === "ir";
+  options.remarks = flags.has("remarks");
+  options.constants = flags.has("constants");
+  options.optimizeLevel = Number(radioValue(interaction, "optimize_level", "2"));
+  options.debugLevel = Number(radioValue(interaction, "debug_level", "2"));
 
-  options.native = options.architecture !== "";
-
-  const ephemeral = interaction.fields.getTextInputValue("ephemeral") === "1";
+  const ephemeral = flags.has("hide");
+  await interaction.deferReply({ ephemeral });
 
   // Neutralise directives in the source so the modal's options win.
-  info.content = info.content
+  const content = info.content
     .replace("--!optimize", "--")
     .replace("--!native", "--aaa");
 
-  const bytecode = await getByteCode(options, info.content);
-  await interaction.deferReply({ ephemeral: ephemeral });
-
-  reply(
+  const bytecode = await getByteCode(options, content);
+  await reply(
     interaction,
     byteCodeOptionsToString(options) + bytecode,
     ephemeral,
     "armasm",
     info.msgLink,
   );
+}
 
-  delete byteCodeModalData[nonce];
+function resolveSnippet(userId, name) {
+  if (!name) return null;
+  const snippet = getSnippet(userId, name);
+  if (!snippet) throw new Error(`Snippet \`${name}\` no longer exists.`);
+  return snippet.code;
 }
 
 async function handleCompileModal(interaction, nonce) {
   const info = byteCodeModalData[nonce];
-  if (!info) return;
+  if (!info) {
+    await interaction.reply({ content: EXPIRED, ephemeral: true });
+    return;
+  }
+  delete byteCodeModalData[nonce];
 
-  const logOutput = interaction.fields.getTextInputValue("log") === "1";
-  const timestamps = interaction.fields.getTextInputValue("timestamps") === "1";
+  const flags = checked(interaction, "flags");
   const runTime = interaction.fields.getTextInputValue("run_time") || "15";
-  const ephemeral = interaction.fields.getTextInputValue("ephemeral") === "1";
+  const ephemeral = flags.has("hide");
   const additionalCode =
     interaction.fields.getTextInputValue("additional_code") || "";
-  await interaction.deferReply({ ephemeral: ephemeral });
+  const snippetValue = selected(interaction, "snippet");
+  await interaction.deferReply({ ephemeral });
 
-  let code = info.content;
-  const originalInteraction = info.data;
-  const headers = `\nOUTPUT_LOGS=${
-    logOutput ? "true" : "false"
-  }\nTIMESTAMP=${timestamps ? "true" : "false"}\nTIMEOUT=${runTime}\n`;
-  const addExtraCode = (main) => additionalCode.includes("{CODE}")
-    ? additionalCode.replace(/{CODE}/g, () => main)
-    : main + "\n" + additionalCode;
+  const headers = `\nOUTPUT_LOGS=${flags.has("logs")}\nTIMESTAMP=${flags.has("timestamps")}\nTIMEOUT=${runTime}\n`;
+  const addExtraCode = (main) => /\{CODE\}/i.test(additionalCode)
+    ? additionalCode.replace(/\{CODE\}/gi, () => main)
+    : additionalCode ? main + "\n" + additionalCode : main;
+  let code;
   try {
-    code = buildModuleRun(code, info.modules || [], addExtraCode);
+    const snippet = resolveSnippet(interaction.user.id, snippetValue);
+    const wrap = (main) => addExtraCode(snippet === null ? main : applySnippet(snippet, main));
+    code = buildModuleRun(info.content, info.modules || [], wrap);
   } catch (error) {
-    delete byteCodeModalData[nonce];
     await interaction.editReply({ content: error.message });
     return;
   }
+  if (snippetValue) record("snippet", "apply");
   code = headers + "\n" + code;
 
-  delete byteCodeModalData[nonce];
   sendCompileRequestToRoblox(
     code,
     interaction.id,
@@ -82,18 +114,39 @@ async function handleCompileModal(interaction, nonce) {
     interaction.channelId,
     interaction.targetId,
     interaction,
-    originalInteraction,
+    info.data,
   ).catch((error) =>
     logBot("Compile Dispatch Failed", error.message),
   );
 }
 
+async function handleSnippetModal(interaction, previousName) {
+  const name = interaction.fields.getTextInputValue("name");
+  const code = interaction.fields.getTextInputValue("code");
+  let result;
+  try {
+    result = saveSnippet(interaction.user.id, name, code, previousName || null);
+  } catch (error) {
+    await interaction.reply({ content: error.message, ephemeral: true });
+    return;
+  }
+  const renamed = previousName && previousName !== result.name;
+  const verb = renamed ? `Renamed \`${previousName}\` to` : result.replaced ? "Updated" : "Saved";
+  record("snippet", renamed ? "rename" : result.replaced ? "update" : "save");
+  await interaction.reply({
+    content: `${verb} snippet \`${result.name}\`. Use it from **Compile With Options** or \`/snippet\`.`,
+    ephemeral: true,
+  });
+}
+
 async function handleModalSubmit(interaction) {
-  const [kind, nonce] = interaction.customId.split(":");
+  const [kind, nonce] = interaction.customId.split(/:(.*)/s);
   if (kind === "bytecode_modal") {
     return handleByteCodeModal(interaction, nonce);
   } else if (kind === "compile_modal") {
     return handleCompileModal(interaction, nonce);
+  } else if (kind === "snippet_modal") {
+    return handleSnippetModal(interaction, nonce);
   }
 }
 

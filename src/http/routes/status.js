@@ -17,6 +17,7 @@ const {
 const { getMaxWorkers } = require("../../profiles");
 const { storeStats } = require("../../sourceStore");
 const { shareStoreStats } = require("../../shareStore");
+const { snippetStoreStats } = require("../../snippetStore");
 const { previewStats } = require("../../sharePreview");
 const { pageViewSeries, pageViewStats } = require("../../pageViews");
 const { activitySeries } = require("../../dailyActivity");
@@ -87,6 +88,7 @@ function collect(now = Date.now()) {
   const limited = windows("limited", now);
   const errors = windows("error", now);
   const shares = windows("share", now);
+  const snippets = windows("snippet", now);
 
   const workers = Object.values(RobloxServers);
   const studio = workers.filter((worker) => worker.kind === "studio");
@@ -175,6 +177,7 @@ function collect(now = Date.now()) {
     blocks: listActorBlocks(now),
     store,
     shares: { events: shares, store: shareStoreStats(), previews: previewStats() },
+    snippets: { events: snippets, store: snippetStoreStats() },
     pageViews: pageViewStats(now),
     discord,
     recentErrors: recentErrors(20),
@@ -338,6 +341,15 @@ function rows(stats) {
         ["Last 30 days", String(stats.pageViews.month)],
         ["Top pages (7 days)", stats.pageViews.topPages.map(([page, n]) => `${page} ${n}`).join(", ") || "-"],
         ["Linked from (7 days)", stats.pageViews.topSources.map(([source, n]) => `${source} ${n}`).join(", ") || "-"],
+      ],
+    ],
+    [
+      "Snippets",
+      [
+        ["Saved", `${stats.snippets.store.snippets} by ${stats.snippets.store.users} users (max ${stats.snippets.store.perUser} each)`],
+        ["On disk", `${formatBytes(stats.snippets.store.bytes)} / ${formatBytes(stats.snippets.store.budgetBytes)}`],
+        [`Activity (24h)${dayNote}`, breakdown(stats.snippets.events.day.byName)],
+        [`Activity (48h)${twoDayNote}`, String(stats.snippets.events.twoDay.total)],
       ],
     ],
     [

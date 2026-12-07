@@ -14,12 +14,18 @@ const {
   getByteCodeOptions,
 } = require("../../tools/bytecode");
 const {
+  getCodeFromContextMenu,
   getInputsFromContext,
   getRunSourcesFromContextMenu,
   getTagSourceFromContextMenu,
 } = require("../attachments");
 const { buildModuleRun } = require("../modules");
-const { createByteModal, createCompileModal } = require("../modals");
+const {
+  createByteModal,
+  createCompileModal,
+  createSnippetModal,
+} = require("../modals");
+const { MAX_CODE } = require("../../snippetStore");
 const { reply } = require("../reply");
 const { sendCompileRequestToRoblox } = require("../tasks");
 const {
@@ -121,6 +127,18 @@ async function handleTagPreview(interaction) {
   await interaction.editReply({ embeds, components });
 }
 
+async function handleSaveSnippet(interaction) {
+  const code = await getCodeFromContextMenu(interaction);
+  if (code.length > MAX_CODE) {
+    await interaction.reply({
+      content: `That code is ${code.length} characters; snippets are capped at ${MAX_CODE}.`,
+      ephemeral: true,
+    });
+    return;
+  }
+  await createSnippetModal(interaction, { code });
+}
+
 /** @param {import('discord.js').MessageContextMenuCommandInteraction} interaction */
 async function handleContextMenu(interaction) {
   if (interaction.commandName === "input") {
@@ -129,6 +147,10 @@ async function handleContextMenu(interaction) {
 
   if (interaction.commandName === "previewTag") {
     return handleTagPreview(interaction);
+  }
+
+  if (interaction.commandName === "saveSnippet") {
+    return handleSaveSnippet(interaction);
   }
 
   // Only runs use modules; the other tools see main alone.

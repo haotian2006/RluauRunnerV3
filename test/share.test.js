@@ -69,15 +69,19 @@ test("routes store, read back and rate limit", async () => {
     assert.strictEqual((await post("not valid!")).status, 400);
     assert.strictEqual((await post("a".repeat(1001))).status, 413);
     // 10 a minute per caller: one used above, nine more pass, the next is refused.
-    for (let i = 0; i < 9; i++) assert.strictEqual((await post(`s${i}`)).status, 200);
+    for (let i = 0; i < 8; i++) assert.strictEqual((await post(`s${i}`)).status, 200);
+    const last = await post("last_state");
+    assert.strictEqual(last.status, 200);
+    const lastId = (await last.json()).id;
     const limited = await post("one_too_many");
     assert.strictEqual(limited.status, 429);
     assert.ok(Number(limited.headers.get("retry-after")) > 0);
     // Code that already has a link still gets it back while limited, since nothing new is stored.
-    const again = await post("route_state");
+    // The newest link is reused because the test TTL is 0.2 s.
+    const again = await post("last_state");
     assert.strictEqual(again.status, 200);
     const reused = await again.json();
-    assert.strictEqual(reused.id, id);
+    assert.strictEqual(reused.id, lastId);
     assert.strictEqual(reused.reused, true);
   } finally {
     server.close();
