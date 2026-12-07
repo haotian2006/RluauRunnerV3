@@ -4,6 +4,8 @@ const { logBot } = require("../log");
 
 const client = new Client({
   intents: [GatewayIntentBits.Guilds],
+  // Run output and snippets echo user text; nothing pings unless a reply opts in.
+  allowedMentions: { parse: [], repliedUser: false },
 });
 
 function login() {
